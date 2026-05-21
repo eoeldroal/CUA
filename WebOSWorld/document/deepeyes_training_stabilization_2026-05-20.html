@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeepEyes Training Stabilization Notes</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #121933;
+      --panel-2: #0f1530;
+      --text: #e8edf7;
+      --muted: #aab5cc;
+      --line: #27304f;
+      --accent: #7cc4ff;
+      --warn: #ffcc66;
+      --ok: #7de2a6;
+      --bad: #ff8a8a;
+      --code: #0a0f1f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: linear-gradient(180deg, #0a0f1e 0%, #0d1325 100%);
+      color: var(--text);
+      line-height: 1.58;
+    }
+    .wrap {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+    }
+    h1, h2, h3 { margin: 0 0 12px; line-height: 1.2; }
+    h1 { font-size: 32px; }
+    h2 {
+      margin-top: 28px;
+      padding-top: 18px;
+      border-top: 1px solid var(--line);
+      font-size: 22px;
+    }
+    h3 { font-size: 17px; margin-top: 18px; }
+    p { margin: 10px 0; color: var(--text); }
+    .muted { color: var(--muted); }
+    .lead {
+      margin-top: 12px;
+      padding: 16px 18px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: rgba(18, 25, 51, 0.72);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      margin-bottom: 10px;
+    }
+    .ok { background: rgba(125, 226, 166, 0.15); color: var(--ok); }
+    .warn { background: rgba(255, 204, 102, 0.14); color: var(--warn); }
+    .bad { background: rgba(255, 138, 138, 0.14); color: var(--bad); }
+    ul, ol { margin: 10px 0 0 20px; padding: 0; }
+    li { margin: 8px 0; }
+    code, pre {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+    }
+    code {
+      background: rgba(10, 15, 31, 0.95);
+      border: 1px solid rgba(39, 48, 79, 0.95);
+      border-radius: 6px;
+      padding: 1px 6px;
+      color: #d9e3ff;
+    }
+    pre {
+      margin: 12px 0;
+      padding: 14px;
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--code);
+      color: #d9e3ff;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 12px;
+      border: 1px solid var(--line);
+      background: var(--panel-2);
+    }
+    th, td {
+      text-align: left;
+      vertical-align: top;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+    th {
+      color: #cfe0ff;
+      background: rgba(255, 255, 255, 0.02);
+      font-weight: 600;
+    }
+    .section-note {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-left: 3px solid var(--accent);
+      background: rgba(124, 196, 255, 0.08);
+      color: #dce7fb;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>DeepEyes RL / Distillation Stabilization Notes</h1>
+    <p class="muted">작성 시점: 2026-05-20</p>
+
+    <div class="lead">
+      <p>이 문서는 DeepEyes chart/tool 실험에서 발생했던 주요 실패 원인, 적용한 수정, 현재의 계약, 남은 주의 사항을 정리한다.</p>
+      <p>범위는 다음 두 경로를 포함한다.</p>
+      <ul>
+        <li><code>SKD</code> teacher verify / chunk replacement 경로</li>
+        <li><code>on-policy KD</code> teacher-only logprob 경로</li>
+      </ul>
+    </div>
+
+    <h2>1. 핵심 결론</h2>
+    <div class="grid">
+      <div class="card">
+        <div class="badge ok">현재 상태</div>
+        <p>teacher delta logprob 경로는 이제 <code>Pydantic</code> + <code>DataProto</code> 계약을 통해 길이 불일치를 더 이른 지점에서 검증한다.</p>
+      </div>
+      <div class="card">
+        <div class="badge warn">중요 포인트</div>
+        <p><code>on-policy teacher-only multimodal</code>와 <code>SKD multimodal verify</code>는 <code>logprob_start_len</code> 좌표계가 같지 않았다. 이 차이를 명시적으로 허용하도록 정리했다.</p>
+      </div>
+      <div class="card">
+        <div class="badge ok">경량화</div>
+        <p>프로세스 간 <code>DataProto</code>에는 더 이상 전체 <code>sequence_ids</code>를 싣지 않는다. 길이 검증에 필요한 메타만 전달한다.</p>
+      </div>
+    </div>
+
+    <h2>2. 주요 변경 사항</h2>
+
+    <h3>2.1 Dataset / Tool schema 경량화</h3>
+    <ul>
+      <li><code>WebOSWorld/DeepEyes/deepeyes_async_skd/deepeyes_fixed.py</code></li>
+      <li><code>WebOSWorld/DeepEyes/deepeyes_on_policy_kd/deepeyes_fixed.py</code></li>
+    </ul>
+    <p>dataset filtering 단계에서 실제 tool actor를 띄우지 않고, tool schema만 읽도록 변경했다. preprocessing 단계에서 불필요한 Ray visual worker churn을 줄이기 위한 수정이다.</p>
+
+    <h3>2.2 Judge 경로 정리</h3>
+    <ul>
+      <li><code>WebOSWorld/DeepEyes/deepeyes_common/judge.py</code></li>
+    </ul>
+    <p>judge 응답은 <code>Responses API + structured output</code> 기반으로 정리했으며, 최종 출력 스키마는 <code>judgement: Literal["CORRECT", "INCORRECT"]</code>로 단순화했다.</p>
+
+    <h3>2.3 Teacher-only prompt merge 보강</h3>
+    <ul>
+      <li><code>verl/experimental/agent_loop/skd_agent_loop.py</code></li>
+      <li><code>verl/experimental/agent_loop/teacher_prompt.py</code></li>
+    </ul>
+    <p>DeepEyes는 system message의 <code>content</code>가 string이 아니라 block list인 경우가 많다. 기존 구현은 이 경우 teacher-only system prompt를 제대로 합치지 못했다. block-style system content에도 teacher guidance를 append 하도록 보강했다.</p>
+
+    <h3>2.4 VisualExecutionWorker abort 제거</h3>
+    <ul>
+      <li><code>verl/tools/image_zoom_in_tool.py</code></li>
+    </ul>
+    <p><code>ImageZoomInTool</code>이 사용하지 않는 <code>VisualExecutionWorker</code> actor pool을 생성하던 부분을 제거했다. crop은 inline 실행되고 있었으므로, actor pool은 noise만 만들고 있었다.</p>
+
+    <h3>2.5 SGLang multimodal prompt-logprob contract 보강</h3>
+    <ul>
+      <li><code>verl/workers/rollout/utils.py</code></li>
+      <li><code>verl/workers/rollout/sglang_rollout/async_sglang_server.py</code></li>
+      <li><code>verl/experimental/agent_loop/teacher_prompt.py</code></li>
+      <li><code>verl/experimental/teacher_loop/teacher_manager.py</code></li>
+      <li><code>verl/experimental/agent_loop/agent_loop.py</code></li>
+      <li><code>verl/experimental/agent_loop/skd_agent_loop.py</code></li>
+    </ul>
+    <p>가장 중요한 수정이다. local HF processor가 보는 expanded prompt 길이와, SGLang이 실제 request로 받는 compact prompt 길이를 구분하는 계약을 명시적으로 만들었다.</p>
+
+    <h2>3. Teacher delta logprob 계약</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>항목</th>
+          <th>설명</th>
+          <th>현재 처리</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>logical_prompt_length</code></td>
+          <td>local HF processor 기준 expanded prompt 길이</td>
+          <td>Pydantic contract에서 검증</td>
+        </tr>
+        <tr>
+          <td><code>server_prompt_length</code></td>
+          <td>SGLang token-in request에 실제로 전달된 compact prompt 길이</td>
+          <td>Pydantic contract에서 검증</td>
+        </tr>
+        <tr>
+          <td><code>expected_mm_prefix_surplus</code></td>
+          <td><code>logical - server</code> 차이</td>
+          <td>Pydantic contract 및 SGLang extractor에서 검증</td>
+        </tr>
+        <tr>
+          <td><code>logprob_start_len</code></td>
+          <td>SGLang prompt_logprobs 시작 위치</td>
+          <td>compact / expanded 둘 다 허용</td>
+        </tr>
+        <tr>
+          <td><code>expected_logprob_rows</code></td>
+          <td>teacher가 반환해야 할 suffix row 수</td>
+          <td>response 길이와 일치해야 함</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <div class="section-note">
+      <strong>중요:</strong> <code>on-policy teacher-only multimodal</code>는 현재 <code>expanded start_len</code>를 사용한다. <code>SKD multimodal verify</code>도 expanded start_len을 사용한다. 텍스트-only teacher-only 경로는 compact와 expanded가 동일하다.
+    </div>
+
+    <h2>4. 프로세스 내부 / 프로세스 간 계약</h2>
+
+    <h3>4.1 현재 적극적으로 Pydantic을 쓰는 곳</h3>
+    <ul>
+      <li><code>TeacherPromptBuildResult</code></li>
+      <li><code>TeacherLogprobRequestContract</code></li>
+      <li><code>TeacherLogprobRequestMetadata</code></li>
+      <li><code>TeacherLogprobRows</code></li>
+      <li><code>SGLangPromptTokenContract</code></li>
+    </ul>
+
+    <h3>4.2 DataProto를 쓰는 actor 경계</h3>
+    <ul>
+      <li>trainer ↔ agent loop batch 경계</li>
+      <li>reward loop batch 경계</li>
+      <li>teacher delta logprob request metadata 경계</li>
+    </ul>
+
+    <h3>4.3 아직 전면 전환하지 않은 곳</h3>
+    <ul>
+      <li><code>AgentData</code> 자체는 아직 plain mutable object</li>
+      <li><code>SkdTurnChunkState</code>는 dataclass</li>
+      <li>student generation request는 여전히 raw kwargs 기반</li>
+    </ul>
+    <p>이번 안정화는 전역 구조를 뒤엎지 않고, 실제 실패하던 teacher delta 경로에 한정해서 타입 계약을 강화하는 방향으로 진행했다.</p>
+
+    <h2>5. on-policy와 SKD 비교 시 주의 사항</h2>
+    <ol>
+      <li><strong>teacher prompt 파일 변경 후에는 반드시 새 프로세스로 재시작</strong>해야 한다. worker init 시 1회만 로드된다.</li>
+      <li><strong>tool usage가 늘었다고 해서 바로 안정적이라는 뜻은 아니다.</strong> invalid bbox가 늘면 reward는 오히려 악화될 수 있다.</li>
+      <li><strong>teacher inference budget</strong>은 SKD와 on-policy를 맞춰 두어야 한다. 그렇지 않으면 길이/throughput 비교가 왜곡된다.</li>
+      <li><strong>on-policy와 SKD는 teacher `start_len` semantics가 같지 않을 수 있다.</strong> 지금 코드는 그 차이를 허용하지만, 새 경로를 추가할 때는 다시 점검해야 한다.</li>
+    </ol>
+
+    <h2>6. 현재 확인된 실패 패턴</h2>
+    <div class="grid">
+      <div class="card">
+        <div class="badge bad">실패 패턴</div>
+        <p><code>ValueError: exact-position contract is inconsistent</code></p>
+        <p class="muted">원인: compact / expanded prompt-logprob 좌표계 혼동</p>
+      </div>
+      <div class="card">
+        <div class="badge bad">실패 패턴</div>
+        <p><code>Invalid bbox shape</code>, <code>[0,0,0,0]</code>, 음수 좌표, normalized-looking small decimal 좌표</p>
+        <p class="muted">원인: tool usage 강제는 됐지만 bbox contract가 약함</p>
+      </div>
+      <div class="card">
+        <div class="badge warn">노이즈</div>
+        <p><code>VisualExecutionWorker SIGABRT</code></p>
+        <p class="muted">원인: 실제 crop에 쓰이지 않는 Ray actor pool teardown noise. 현재 제거됨.</p>
+      </div>
+    </div>
+
+    <h2>7. 테스트 범위</h2>
+    <p>이번에 실제 경로를 더 강하게 모사하는 테스트를 추가했다.</p>
+    <ul>
+      <li><code>tests/skd/test_agent_loop_teacher_only_guidance.py</code>
+        <ul>
+          <li><code>generate_sequences → AgentLoopWorker → AsyncTeacherLLMServerManager → Ray fake server actor</code></li>
+          <li>text teacher-only end-to-end</li>
+          <li>multimodal teacher-only end-to-end</li>
+        </ul>
+      </li>
+      <li><code>tests/skd/test_sglang_prompt_logprobs_delta.py</code></li>
+      <li><code>tests/skd/test_teacher_manager_delta_contract.py</code></li>
+      <li><code>tests/skd/test_skd_logic.py</code></li>
+    </ul>
+
+    <pre>cd /NHNHOME/OSWorld
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest -q \
+  tests/skd/test_agent_loop_teacher_only_guidance.py \
+  tests/skd/test_sglang_prompt_logprobs_delta.py \
+  tests/skd/test_teacher_manager_delta_contract.py \
+  tests/skd/test_skd_logic.py \
+  -k 'teacher or delta or prompt_logprobs'</pre>
+
+    <p>최근 결과: <code>56 passed, 36 deselected</code></p>
+
+    <h2>8. 추천 운영 체크리스트</h2>
+    <ol>
+      <li>teacher system prompt 수정 후 반드시 재시작</li>
+      <li>on-policy KD 재실행 시 첫 번째 failure가
+        <code>teacher delta contract</code>인지,
+        <code>invalid bbox</code>인지 분리해서 확인</li>
+      <li>멀티모달 teacher request에 대해
+        <code>server_prompt_length</code>,
+        <code>logical_prompt_length</code>,
+        <code>surplus</code>,
+        <code>start_len</code>를 같이 기록</li>
+      <li>tool prompt를 과하게 강제하면 bbox 품질이 악화될 수 있으므로 reward와 함께 모니터링</li>
+    </ol>
+
+    <h2>9. 관련 파일</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>구분</th>
+          <th>파일</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Teacher prompt contract</td>
+          <td><code>verl/experimental/agent_loop/teacher_prompt.py</code></td>
+        </tr>
+        <tr>
+          <td>On-policy teacher logprobs</td>
+          <td><code>verl/experimental/agent_loop/agent_loop.py</code></td>
+        </tr>
+        <tr>
+          <td>SKD teacher verify</td>
+          <td><code>verl/experimental/agent_loop/skd_agent_loop.py</code></td>
+        </tr>
+        <tr>
+          <td>Teacher manager</td>
+          <td><code>verl/experimental/teacher_loop/teacher_manager.py</code></td>
+        </tr>
+        <tr>
+          <td>SGLang rollout server</td>
+          <td><code>verl/workers/rollout/sglang_rollout/async_sglang_server.py</code></td>
+        </tr>
+        <tr>
+          <td>Image zoom tool</td>
+          <td><code>verl/tools/image_zoom_in_tool.py</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>

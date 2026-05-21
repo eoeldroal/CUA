@@ -1,0 +1,10 @@
+tools:
+  - class_name: verl.tools.mcp_search_tool.MCPSearchTool
+    config:
+      rate_limit: 120
+      timeout: 120
+      type: mcp
+    mcp:
+      mcp_servers_config_path: ${oc.env:VERL_MCP_SERVER_CONFIG,./mcp_server.json}
+      tool_selected_list:
+        - tavily_search_tool

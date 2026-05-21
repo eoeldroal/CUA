@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -xeuo pipefail
+
+cd /NHNHOME/OSWorld
+ACTOR_MODEL_PATH="${ACTOR_MODEL_PATH:-/NHNHOME/OSWorld/checkpoints/verl_async_skd_qwen3_math_tool_fsdp/qwen3_4b_to_32b_async_skd_tool/global_step_20/actor_merged_hf}"
+AIME_VAL_PATH="${AIME_VAL_PATH:-/NHNHOME/OSWorld/data/aime-2024.repeated32.backup.parquet}"
+MATH500_VAL_PATH="${MATH500_VAL_PATH:-/NHNHOME/OSWorld/data/math500/test.parquet}"
+BENCHMARK_NAME="${BENCHMARK_NAME:-qwen3_math_tool_benchmark_valonly_8gpu_skd_step20_repeated_aime}"
+PROJECT_NAME="${PROJECT_NAME:-verl_async_skd_qwen3_math_tool_fsdp}"
+PYTHON_BIN="${PYTHON_BIN:-${CONDA_PREFIX:+${CONDA_PREFIX}/bin/python}}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+VAL_N="${VAL_N:-4}"
+
+SGLANG_NUMA_BIND_V2=0 \
+SGLANG_ENABLE_TORCH_INFERENCE_MODE=1 \
+HYDRA_FULL_ERROR=1 \
+"${PYTHON_BIN}" -m verl.trainer.main_ppo \
+    model_engine=veomni \
+    "data.train_files=['/NHNHOME/OSWorld/data/nemotron_cascade_rl_math_multiturn_w_tool/train.parquet']" \
+    "data.val_files=['${AIME_VAL_PATH}','${MATH500_VAL_PATH}']" \
+    data.val_batch_size=512 \
+    data.return_raw_chat=True \
+    data.train_batch_size=512 \
+    data.max_prompt_length=1024 \
+    data.max_response_length=16384 \
+    data.filter_overlong_prompts=True \
+    data.filter_overlong_prompts_workers=64 \
+    data.truncation=error \
+    data.shuffle=False \
+    algorithm.adv_estimator=grpo \
+    algorithm.use_kl_in_reward=False \
+    distillation.enabled=False \
+    actor_rollout_ref.model.path="${ACTOR_MODEL_PATH}" \
+    actor_rollout_ref.model.enable_gradient_checkpointing=True \
+    actor_rollout_ref.model.use_remove_padding=True \
+    actor_rollout_ref.model.use_fused_kernels=False \
+    actor_rollout_ref.actor.use_torch_compile=False \
+    reward.custom_reward_function.path=/NHNHOME/OSWorld/examples/grpo_trainer/reward_fn_math_verify.py \
+    reward.custom_reward_function.name=compute_score_math_verify \
+    actor_rollout_ref.rollout.name=sglang \
+    actor_rollout_ref.rollout.mode=async \
+    actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.80 \
+    actor_rollout_ref.rollout.calculate_log_probs=False \
+    actor_rollout_ref.rollout.n=1 \
+    data.gen_batch_size=512 \
+    actor_rollout_ref.rollout.max_model_len=17409 \
+    actor_rollout_ref.rollout.max_num_batched_tokens=17409 \
+    actor_rollout_ref.rollout.max_num_seqs=512 \
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.attention_backend=triton \
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.mm_attention_backend=triton_attn \
+    +actor_rollout_ref.rollout.engine_kwargs.sglang.disable_piecewise_cuda_graph=True \
+    actor_rollout_ref.rollout.agent.num_workers=8 \
+    actor_rollout_ref.rollout.agent.default_agent_loop=tool_agent \
+    actor_rollout_ref.rollout.val_kwargs.n="${VAL_N}" \
+    actor_rollout_ref.rollout.val_kwargs.do_sample=True \
+    actor_rollout_ref.rollout.val_kwargs.temperature=0.6 \
+    actor_rollout_ref.rollout.val_kwargs.top_p=0.95 \
+    actor_rollout_ref.rollout.val_kwargs.top_k=20 \
+    actor_rollout_ref.rollout.multi_turn.enable=True \
+    actor_rollout_ref.rollout.multi_turn.tool_config_path=/NHNHOME/OSWorld/examples/sglang_multiturn/config/tool_config/sandbox_fusion_tool_config.yaml \
+    actor_rollout_ref.rollout.multi_turn.format=qwen3_coder \
+    actor_rollout_ref.actor.optim.lr=1e-6 \
+    actor_rollout_ref.actor.ppo_mini_batch_size=32 \
+    actor_rollout_ref.actor.use_dynamic_bsz=True \
+    actor_rollout_ref.actor.calculate_entropy=False \
+    actor_rollout_ref.actor.ppo_max_token_len_per_gpu=5120 \
+    actor_rollout_ref.actor.veomni.param_offload=True \
+    actor_rollout_ref.actor.veomni.optimizer_offload=True \
+    actor_rollout_ref.actor.veomni.enable_full_shard=True \
+    actor_rollout_ref.actor.veomni.ulysses_parallel_size=8 \
+    actor_rollout_ref.actor.veomni.expert_parallel_size=1 \
+    'trainer.logger=["console","wandb"]' \
+    trainer.project_name="${PROJECT_NAME}" \
+    trainer.experiment_name="${BENCHMARK_NAME}" \
+    trainer.default_local_dir=/NHNHOME/OSWorld/checkpoints/"${PROJECT_NAME}"/"${BENCHMARK_NAME}" \
+    trainer.validation_data_dir=/NHNHOME/OSWorld/checkpoints/"${PROJECT_NAME}"/"${BENCHMARK_NAME}"/validation_generations \
+    trainer.n_gpus_per_node=8 \
+    trainer.nnodes=1 \
+    trainer.val_before_train=True \
+    trainer.val_only=True \
+    trainer.save_freq=-1 \
+    trainer.test_freq=-1 \
+    trainer.resume_mode=disable \
+    trainer.total_epochs=1 \
+    +trainer.use_legacy_worker_impl=disable \
+    "$@"
