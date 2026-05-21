@@ -42,15 +42,21 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.tokenizer_manager import ServerStatus
 
+from verl.experimental.agent_loop.teacher_prompt import TeacherLogprobRequestMetadata
+from verl.protocol import DataProto
 from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_visible_devices_keyword
-from verl.utils.net_utils import get_free_port, is_valid_ipv6_address
+from verl.utils.net_utils import is_valid_ipv6_address
 from verl.utils.profiler import DistProfiler, build_sglang_profiler_args
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
 from verl.workers.rollout.sglang_rollout.sglang_rollout import _set_envs_and_config
 from verl.workers.rollout.sglang_rollout.utils import SGLANG_LORA_NAME
-from verl.workers.rollout.utils import get_max_position_embeddings, run_uvicorn
+from verl.workers.rollout.utils import (
+    build_sglang_prompt_token_contract,
+    get_max_position_embeddings,
+    run_uvicorn,
+)
 
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
@@ -207,15 +213,17 @@ def _extract_skd_delta_prompt_logprobs_sglang(
             f"prompt_logprobs_start_len={prompt_logprobs_start_len}."
         )
     expected_total_rows = expected_len + 1
-    if prompt_tokens is not None:
-        prompt_token_contract_rows = int(prompt_tokens) - prompt_logprobs_start_len
-        if prompt_token_contract_rows != expected_total_rows:
-            raise ValueError(
-                "SGLang SKD delta prompt_logprobs exact-position contract is inconsistent: "
-                f"prompt_tokens={prompt_tokens}, prompt_logprobs_start_len={prompt_logprobs_start_len}, "
-                f"expected_total_rows={expected_total_rows}, expected_logprob_rows={expected_len}, "
-                f"expected_mm_prefix_surplus={expected_mm_prefix_surplus}."
-            )
+    # NOTE:
+    # `meta_info["prompt_tokens"]` is not stable enough to use as a hard contract
+    # boundary here. Depending on the request path and backend internals, it may be
+    # reported in either expanded or compact coordinates. Our authoritative
+    # contract is instead:
+    #   1) request-side `expected_logprob_rows`
+    #   2) returned row count
+    #   3) leading placeholder semantics for delta mode
+    #
+    # We therefore keep `prompt_tokens` only for tracing/debugging and do not fail
+    # the request based on it.
 
     # SGLang regular requests align input logprob arrays to
     # origin_input_ids[logprob_start_len:]:
@@ -284,6 +292,58 @@ def _extract_skd_delta_prompt_logprobs_sglang(
 
     result_dict["prompt_ids"] = prompt_ids_ls
     result_dict["prompt_logprobs"] = prompt_logprobs_ls
+
+
+def _resolve_teacher_request_contract(
+    request_contract_proto: Optional[DataProto],
+    *,
+    prompt_ids: list[int],
+    prompt_logprobs_start_len: Optional[int],
+    prompt_logprobs_expected_len: Optional[int],
+    expected_mm_prefix_surplus: Optional[int],
+) -> tuple[
+    Optional[TeacherLogprobRequestMetadata],
+    Optional[int],
+    Optional[int],
+    Optional[int],
+]:
+    if request_contract_proto is None:
+        return None, prompt_logprobs_start_len, prompt_logprobs_expected_len, expected_mm_prefix_surplus
+
+    contract = TeacherLogprobRequestMetadata.from_dataproto(request_contract_proto)
+    normalized_prompt_len = len(list(prompt_ids))
+    if contract.sequence_length is not None and contract.sequence_length != normalized_prompt_len:
+        raise ValueError(
+            "Teacher logprob request contract sequence length diverged from the server prompt_ids: "
+            f"contract_seq_len={contract.sequence_length}, server_seq_len={normalized_prompt_len}."
+        )
+    if prompt_logprobs_start_len is not None and int(prompt_logprobs_start_len) != contract.logprob_start_len:
+        raise ValueError(
+            "Teacher logprob request contract start len diverged from sampling params: "
+            f"contract_start={contract.logprob_start_len}, sampled_start={prompt_logprobs_start_len}."
+        )
+    if (
+        prompt_logprobs_expected_len is not None
+        and int(prompt_logprobs_expected_len) != contract.expected_logprob_rows
+    ):
+        raise ValueError(
+            "Teacher logprob request contract expected rows diverged from sampling params: "
+            f"contract_rows={contract.expected_logprob_rows}, sampled_rows={prompt_logprobs_expected_len}."
+        )
+    if (
+        expected_mm_prefix_surplus is not None
+        and int(expected_mm_prefix_surplus) != contract.expected_mm_prefix_surplus
+    ):
+        raise ValueError(
+            "Teacher logprob request contract multimodal surplus diverged from sampling params: "
+            f"contract_surplus={contract.expected_mm_prefix_surplus}, sampled_surplus={expected_mm_prefix_surplus}."
+        )
+    return (
+        contract,
+        contract.logprob_start_len,
+        contract.expected_logprob_rows,
+        contract.expected_mm_prefix_surplus,
+    )
 
 
 class SGLangHttpServer:
@@ -356,15 +416,16 @@ class SGLangHttpServer:
                 profiler_config = None
         self.profiler_controller = DistProfiler(self.replica_rank, config=profiler_config, tool_config=tool_config)
 
-        # For multi-node, we need dist_init_addr so nodes can coordinate NCCL init.
-        # For single-node, let SGLang handle port selection internally via nccl_port,
-        # which also avoids port conflicts.
         self._master_address = None
         self._master_port = None
         self._master_sock = None
-        if self.nnodes > 1 and self.node_rank == 0:
+        if self.node_rank == 0:
             self._master_address = self._server_address
-            self._master_port, self._master_sock = get_free_port(self._server_address, with_alive_sock=True)
+            dist_init_port_base = int(os.environ.get("VERL_SGLANG_DIST_INIT_PORT_BASE", "45000"))
+            dist_init_port_stride = int(os.environ.get("VERL_SGLANG_DIST_INIT_PORT_STRIDE", "32"))
+            group_seed = f"{self.rollout_mode.value}:{os.path.basename(self.model_config.local_path)}"
+            group_offset = zlib.crc32(group_seed.encode("utf-8")) % 256
+            self._master_port = dist_init_port_base + (group_offset + self.replica_rank) * dist_init_port_stride
             logger.info(
                 f"SGLangHttpServer, replica_rank: {self.replica_rank}, "
                 f"master address: {self._master_address}, port: {self._master_port}"
@@ -380,11 +441,10 @@ class SGLangHttpServer:
         return self._server_address, self._server_port
 
     async def launch_server(self, master_address: str = None, master_port: int = None):
-        if self.nnodes > 1:
-            if self.node_rank != 0:
-                assert master_address and master_port, "non-master node should provide master address and port"
-                self._master_address = master_address
-                self._master_port = master_port
+        if self.node_rank != 0:
+            assert master_address and master_port, "non-master node should provide master address and port"
+            self._master_address = master_address
+            self._master_port = master_port
 
         engine_kwargs = self.config.get("engine_kwargs", {}).get("sglang", {}) or {}
         attention_backend = engine_kwargs.pop("attention_backend", None)
@@ -455,15 +515,12 @@ class SGLangHttpServer:
                     "lora_target_modules": self.model_config.target_modules,
                 }
             )
-        # Only set dist_init_addr for multi-node; for single-node, let SGLang
-        # handle port selection internally via nccl_port to avoid conflicts.
-        if self.nnodes > 1:
-            dist_init_addr = (
-                f"[{self._master_address}]:{self._master_port}"
-                if is_valid_ipv6_address(self._master_address)
-                else f"{self._master_address}:{self._master_port}"
-            )
-            args["dist_init_addr"] = dist_init_addr
+        dist_init_addr = (
+            f"[{self._master_address}]:{self._master_port}"
+            if is_valid_ipv6_address(self._master_address)
+            else f"{self._master_address}:{self._master_port}"
+        )
+        args["dist_init_addr"] = dist_init_addr
 
         if self.config.prometheus.enable:
             if self.config.prometheus.served_model_name:
@@ -631,24 +688,36 @@ class SGLangHttpServer:
         request_id: str,
         image_data: Optional[list[Any]] = None,
         video_data: Optional[list[Any]] = None,
+        request_contract_proto: Optional[DataProto] = None,
     ) -> TokenOutput:
         """Generate sequence with token-in-token-out."""
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
+        prompt_contract = build_sglang_prompt_token_contract(
+            prompt_ids,
+            self.model_config.processor,
+            has_image_data=bool(image_data),
+            has_video_data=bool(video_data),
+        )
+        logical_prompt_ids = prompt_contract.logical_prompt_ids
+        request_prompt_ids = prompt_contract.request_prompt_ids
+        multimodal_surplus = prompt_contract.multimodal_surplus
         _trace_async_skd(
             "sglang.generate_entry",
             request_id=request_id,
-            prompt_len=len(prompt_ids),
+            prompt_len=len(logical_prompt_ids),
+            request_prompt_len=len(request_prompt_ids),
             request_input_kind="input_ids",
             image_count=_safe_len(image_data),
             video_count=_safe_len(video_data),
+            multimodal_surplus=multimodal_surplus,
             sampling_keys=sorted(sampling_params.keys()),
             max_model_len=self.config.max_model_len,
         )
-        max_possible_tokens = self.config.max_model_len - len(prompt_ids) - 1
+        max_possible_tokens = self.config.max_model_len - len(logical_prompt_ids) - 1
 
         if max_possible_tokens < 0:
             raise ValueError(
-                f"Prompt length ({len(prompt_ids)}) exceeds the model's maximum context length "
+                f"Prompt length ({len(logical_prompt_ids)}) exceeds the model's maximum context length "
                 f"({self.config.max_model_len})."
             )
 
@@ -661,7 +730,8 @@ class SGLangHttpServer:
             # Cap max_tokens by response_length to ensure tensor alignment,
             # and by remaining budget to prevent OOM in multi-turn rollouts.
             max_new_tokens = min(
-                self.config.response_length, self.config.prompt_length + self.config.response_length - len(prompt_ids)
+                self.config.response_length,
+                self.config.prompt_length + self.config.response_length - len(logical_prompt_ids),
             )
 
         # Clamp max_new_tokens to the valid range [0, max_possible_tokens]
@@ -680,11 +750,25 @@ class SGLangHttpServer:
         prompt_logprobs_start_len = sampling_params.pop("prompt_logprobs_start_len", None)
         expected_mm_prefix_surplus = sampling_params.pop("expected_mm_prefix_surplus", None)
         prompt_logprobs_expected_len = sampling_params.pop("prompt_logprobs_expected_len", None)
+        teacher_request_contract = None
+        if prompt_logprobs is not None:
+            (
+                teacher_request_contract,
+                prompt_logprobs_start_len,
+                prompt_logprobs_expected_len,
+                expected_mm_prefix_surplus,
+            ) = _resolve_teacher_request_contract(
+                request_contract_proto,
+                prompt_ids=prompt_ids,
+                prompt_logprobs_start_len=prompt_logprobs_start_len,
+                prompt_logprobs_expected_len=prompt_logprobs_expected_len,
+                expected_mm_prefix_surplus=expected_mm_prefix_surplus,
+            )
         prompt_start_window = None
         prompt_tail_tokens = None
         if prompt_logprobs_start_len is not None and _ASYNC_SKD_CHUNK_TRACE > 0:
-            prompt_start_window = _token_window(prompt_ids, int(prompt_logprobs_start_len))
-            prompt_tail_tokens = _token_edges(prompt_ids, head=0, tail=16)
+            prompt_start_window = _token_window(logical_prompt_ids, int(prompt_logprobs_start_len))
+            prompt_tail_tokens = _token_edges(logical_prompt_ids, head=0, tail=16)
         if prompt_logprobs is not None:
             return_logprob = True
         request_input_kind = "input_ids"
@@ -697,7 +781,7 @@ class SGLangHttpServer:
             "image_data": image_data,
             # TODO: support video input for sglang
             # video_data=video_data,
-            "input_ids": prompt_ids,
+            "input_ids": request_prompt_ids,
         }
 
         if prompt_logprobs is not None:
@@ -715,7 +799,9 @@ class SGLangHttpServer:
             elapsed_ms=round(request_build_ms, 1),
             request_input_kind=request_input_kind,
             request_keys=sorted(request.keys()),
-            prompt_len=len(prompt_ids),
+            prompt_len=len(logical_prompt_ids),
+            request_prompt_len=len(request_prompt_ids),
+            multimodal_surplus=multimodal_surplus,
             image_count=_safe_len(image_data),
             return_logprob=return_logprob,
             prompt_logprobs=prompt_logprobs,
@@ -732,7 +818,8 @@ class SGLangHttpServer:
             request_id=request_id,
             elapsed_ms=round(reqinput_ms, 1),
             request_input_kind=request_input_kind,
-            prompt_len=len(prompt_ids),
+            prompt_len=len(logical_prompt_ids),
+            request_prompt_len=len(request_prompt_ids),
             image_count=_safe_len(image_data),
         )
 
@@ -745,13 +832,14 @@ class SGLangHttpServer:
         if prompt_logprobs_expected_len is not None:
             expected_delta_len = int(prompt_logprobs_expected_len)
         elif prompt_logprobs_start_len is not None:
-            expected_delta_len = len(prompt_ids) - prompt_logprobs_start_len - 1
+            expected_delta_len = len(logical_prompt_ids) - prompt_logprobs_start_len - 1
         if is_skd_prompt_logprob:
             _trace_async_skd(
                 "sglang.generate_request_begin",
                 request_id=request_id,
                 request_input_kind=request_input_kind,
-                prompt_len=len(prompt_ids),
+                prompt_len=len(logical_prompt_ids),
+                request_prompt_len=len(request_prompt_ids),
                 max_new_tokens=max_new_tokens,
                 return_logprob=return_logprob,
                 prompt_logprobs=prompt_logprobs,
@@ -759,6 +847,7 @@ class SGLangHttpServer:
                 expected_delta_len=expected_delta_len,
                 prompt_logprobs_expected_len=prompt_logprobs_expected_len,
                 expected_mm_prefix_surplus=expected_mm_prefix_surplus,
+                multimodal_surplus=multimodal_surplus,
                 image_count=_safe_len(image_data),
                 video_count=_safe_len(video_data),
                 max_model_len=self.config.max_model_len,
@@ -768,9 +857,11 @@ class SGLangHttpServer:
                 "sglang.generate_request_begin",
                 request_id=request_id,
                 request_input_kind=request_input_kind,
-                prompt_len=len(prompt_ids),
+                prompt_len=len(logical_prompt_ids),
+                request_prompt_len=len(request_prompt_ids),
                 max_new_tokens=max_new_tokens,
                 return_logprob=return_logprob,
+                multimodal_surplus=multimodal_surplus,
                 image_count=_safe_len(image_data),
                 video_count=_safe_len(video_data),
                 max_model_len=self.config.max_model_len,
@@ -789,7 +880,8 @@ class SGLangHttpServer:
             "sglang.tokenizer_generate_await_begin",
             request_id=request_id,
             request_input_kind=request_input_kind,
-            prompt_len=len(prompt_ids),
+            prompt_len=len(logical_prompt_ids),
+            request_prompt_len=len(request_prompt_ids),
             image_count=_safe_len(image_data),
             return_logprob=return_logprob,
             prompt_logprobs=prompt_logprobs,
@@ -813,7 +905,8 @@ class SGLangHttpServer:
                             request_input_kind=request_input_kind,
                             elapsed_ms=round((time.monotonic() - generate_t0) * 1000, 1),
                             heartbeat_idx=heartbeat_idx,
-                            prompt_len=len(prompt_ids),
+                            prompt_len=len(logical_prompt_ids),
+                            request_prompt_len=len(request_prompt_ids),
                             image_count=_safe_len(image_data),
                             return_logprob=return_logprob,
                             prompt_logprobs=prompt_logprobs,
@@ -993,7 +1086,7 @@ class SGLangHttpServer:
                     _extract_skd_delta_prompt_logprobs_sglang(
                         meta_info=meta_info,
                         num_prompt_logprobs=prompt_logprobs,
-                        sequence_length=len(prompt_ids),
+                        sequence_length=len(logical_prompt_ids),
                         result_dict=extra_fields,
                         prompt_logprobs_start_len=prompt_logprobs_start_len,
                         expected_mm_prefix_surplus=expected_mm_prefix_surplus,
@@ -1003,7 +1096,7 @@ class SGLangHttpServer:
                     _extract_prompt_logprobs_sglang(
                         meta_info=meta_info,
                         num_prompt_logprobs=prompt_logprobs,
-                        sequence_length=len(prompt_ids),
+                        sequence_length=len(logical_prompt_ids),
                         result_dict=extra_fields,
                     )
             except Exception as exc:
@@ -1041,6 +1134,11 @@ class SGLangHttpServer:
                 prompt_logprobs_expected_len=prompt_logprobs_expected_len,
                 expected_mm_prefix_surplus=expected_mm_prefix_surplus,
             )
+            if teacher_request_contract is not None and extracted_rows != teacher_request_contract.expected_logprob_rows:
+                raise ValueError(
+                    "Teacher logprob request contract extracted rows diverged after SGLang parsing: "
+                    f"extracted_rows={extracted_rows}, expected_rows={teacher_request_contract.expected_logprob_rows}."
+                )
 
         token_output_t0 = time.monotonic()
         token_output = TokenOutput(

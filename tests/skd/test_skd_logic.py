@@ -12,23 +12,26 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 
 import verl.experimental.agent_loop.skd_agent_loop as skd_agent_loop_module
-from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput, AgentLoopWorker
+from verl.experimental.agent_loop.agent_loop import AgentLoopManager, AgentLoopMetrics, AgentLoopOutput, AgentLoopWorker
 from verl.experimental.agent_loop.skd_agent_loop import (
     SkdAgentLoop,
     SkdTurnChunkState,
     _build_teacher_logprob_range,
 )
+from verl.experimental.agent_loop.teacher_prompt import TeacherLogprobRequestMetadata
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.experimental.agent_loop.tool_parser import ToolParseError
 from verl.experimental.agent_loop.web_skd_agent_loop import WebSkdAgentLoop
 from verl.experimental.async_skd.events import async_skd_event_context
 from verl.experimental.async_skd.state import SkdPartialState
+from verl.protocol import DataProto
 from verl.workers.rollout.replica import TokenOutput
 
 
@@ -165,6 +168,7 @@ class FakeTeacherServer:
         expected_logprob_rows: int | None = None,
         multi_modal_data: dict[str, Any] | None = None,
         routing_key: str | None = None,
+        request_contract_proto: DataProto | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         prefix_len = logprob_start_len + 1 if logprob_start_len > 0 else 0
         if expected_logprob_rows is None:
@@ -192,6 +196,7 @@ class FakeTeacherServer:
                 "rows": rows,
                 "multi_modal_data": multi_modal_data,
                 "routing_key": routing_key,
+                "request_contract_proto": request_contract_proto,
             }
         )
         self.call_count += 1
@@ -395,6 +400,68 @@ def test_finalize_boundary_output_requires_teacher_rows_for_pending_turn():
 
     with pytest.raises(ValueError, match="teacher row lists"):
         loop._finalize_boundary_agent_output(agent_data)
+
+
+def test_skd_build_teacher_messages_appends_teacher_prompt_to_string_system_content():
+    loop = make_skd_loop(student_chunks=[])
+    loop.teacher_system_prompt = "teacher-system"
+
+    messages = [
+        {"role": "system", "content": "runtime-system"},
+        {"role": "user", "content": "student-task"},
+    ]
+
+    teacher_messages = loop._build_teacher_messages(messages)
+
+    assert teacher_messages[0] == {
+        "role": "system",
+        "content": "runtime-system\n\nteacher-system",
+    }
+    assert teacher_messages[1:] == messages[1:]
+
+
+def test_skd_build_teacher_messages_appends_teacher_prompt_to_block_system_content():
+    loop = make_skd_loop(student_chunks=[])
+    loop.teacher_system_prompt = "teacher-system"
+
+    messages = [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "runtime-system"}],
+        },
+        {
+            "role": "user",
+            "content": [{"type": "image"}, {"type": "text", "text": "student-task"}],
+        },
+    ]
+
+    teacher_messages = loop._build_teacher_messages(messages)
+
+    assert teacher_messages[0]["role"] == "system"
+    assert teacher_messages[0]["content"] == [
+        {"type": "text", "text": "runtime-system\n\nteacher-system"}
+    ]
+    assert teacher_messages[1:] == messages[1:]
+
+
+def test_skd_build_teacher_messages_inserts_block_system_message_when_runtime_has_no_system():
+    loop = make_skd_loop(student_chunks=[])
+    loop.teacher_system_prompt = "teacher-system"
+
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "image"}, {"type": "text", "text": "student-task"}],
+        },
+    ]
+
+    teacher_messages = loop._build_teacher_messages(messages)
+
+    assert teacher_messages[0] == {
+        "role": "system",
+        "content": [{"type": "text", "text": "teacher-system"}],
+    }
+    assert teacher_messages[1:] == messages
 
 
 @pytest.mark.asyncio
@@ -1110,6 +1177,14 @@ async def test_skd_chunk_commit_emits_realtime_progress_event(tmp_path, monkeypa
     assert replacement_event["rows"][0]["teacher_top_ids"][:3] == [100, 101, 102]
     assert replacement_event["rows"][0]["final_token_id"] == 100
     assert replacement_event["rows"][0]["replaced"] is True
+    assert replacement_event["raw_chunk_text"] == "777 20 30"
+    assert replacement_event["verified_chunk_text"] == "100"
+    assert replacement_event["turn_text_tail_before"] == ""
+    assert replacement_event["turn_text_tail_after"] == "100"
+    assert replacement_event["turn_response_len_before"] == 0
+    assert replacement_event["turn_response_len_after"] == 1
+    assert replacement_event["teacher_replacement_token_id"] == 100
+    assert replacement_event["teacher_replacement_token_text"] == "100"
     assert chunk_event["sample_id"] == "sample-reject"
     assert chunk_event["chunk_idx"] == 1
     assert chunk_event["accepted"] == 0
@@ -1118,6 +1193,8 @@ async def test_skd_chunk_commit_emits_realtime_progress_event(tmp_path, monkeypa
     assert chunk_event["response_len"] == 1
     assert chunk_event["raw_chunk"] == [777, 20, 30]
     assert chunk_event["verified_chunk"] == [100]
+    assert chunk_event["raw_chunk_text"] == "777 20 30"
+    assert chunk_event["verified_chunk_text"] == "100"
 
     live_events = [json.loads(line) for line in chunk_live_path.read_text().splitlines()]
     assert len(live_events) == 1
@@ -1134,6 +1211,92 @@ async def test_skd_chunk_commit_emits_realtime_progress_event(tmp_path, monkeypa
     assert live_event["im_start_count"] == 0
     assert live_event["im_end_count"] == 0
     assert live_event["endoftext_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_skd_finalize_boundary_output_keeps_typed_skd_metrics():
+    loop = make_skd_loop(
+        student_chunks=[[10, EOS]],
+        teacher_topk_by_call=[{}],
+    )
+    agent_data = make_agent_data([1, 2, 3])
+
+    next_state = await SkdAgentLoop._handle_generating_state(loop, agent_data, {}, False)
+
+    assert next_state == AgentState.TERMINATED
+    output = loop._finalize_boundary_agent_output(agent_data)
+    skd_metrics = output.metrics.skd
+    assert skd_metrics is not None
+    assert skd_metrics.accept_count == 2
+    assert skd_metrics.reject_count == 0
+    assert skd_metrics.chunk_count == 1
+    assert skd_metrics.verified_token_count == 2
+    assert skd_metrics.accept_rate == 1.0
+    assert skd_metrics.reject_rate == 0.0
+    assert skd_metrics.chunk_replace_rate == 0.0
+    assert skd_metrics.tokens_per_chunk == 2.0
+
+
+def test_agent_loop_performance_metrics_aggregate_typed_skd_metrics():
+    manager = AgentLoopManager.__new__(AgentLoopManager)
+    metrics = [[
+        AgentLoopMetrics(
+            generate_sequences=4.0,
+            tool_calls=1.0,
+            compute_score=0.0,
+            num_preempted=0,
+            skd={
+                "accept_count": 3,
+                "reject_count": 1,
+                "chunk_count": 2,
+                "verified_token_count": 4,
+                "student_gen_ms": 10.0,
+                "teacher_verify_ms": 20.0,
+                "sample_elapsed_ms": 40.0,
+                "accept_rate": 0.75,
+                "reject_rate": 0.25,
+                "chunk_replace_rate": 0.5,
+                "tokens_per_chunk": 2.0,
+            },
+        ).model_dump(),
+        AgentLoopMetrics(
+            generate_sequences=6.0,
+            tool_calls=2.0,
+            compute_score=0.0,
+            num_preempted=1,
+            skd={
+                "accept_count": 1,
+                "reject_count": 1,
+                "chunk_count": 1,
+                "verified_token_count": 2,
+                "student_gen_ms": 30.0,
+                "teacher_verify_ms": 50.0,
+                "sample_elapsed_ms": 90.0,
+                "accept_rate": 0.5,
+                "reject_rate": 0.5,
+                "chunk_replace_rate": 1.0,
+                "tokens_per_chunk": 2.0,
+            },
+        ).model_dump(),
+    ]]
+    output = SimpleNamespace(
+        batch={
+            "prompts": torch.zeros((2, 3), dtype=torch.int64),
+            "attention_mask": torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 1, 0]], dtype=torch.int64),
+        }
+    )
+
+    timing = AgentLoopManager._performance_metrics(manager, metrics, output)
+
+    assert timing["agent_loop/skd/accept_count/sum"] == pytest.approx(4.0)
+    assert timing["agent_loop/skd/reject_count/sum"] == pytest.approx(2.0)
+    assert timing["agent_loop/skd/chunk_count/sum"] == pytest.approx(3.0)
+    assert timing["agent_loop/skd/verified_token_count/sum"] == pytest.approx(6.0)
+    assert timing["agent_loop/skd/accept_rate/mean"] == pytest.approx(0.625)
+    assert timing["agent_loop/skd/reject_rate/mean"] == pytest.approx(0.375)
+    assert timing["agent_loop/skd/chunk_replace_rate/mean"] == pytest.approx(0.75)
+    assert timing["agent_loop/skd/reject_rate_weighted"] == pytest.approx(2.0 / 6.0)
+    assert timing["agent_loop/skd/chunk_replace_rate_weighted"] == pytest.approx(2.0 / 3.0)
 
 
 @pytest.mark.asyncio
@@ -1357,6 +1520,10 @@ async def test_skd_teacher_request_uses_tracked_multimodal_surplus_for_sglang_st
     assert teacher_call["logprob_start_len"] == 961
     assert teacher_call["expected_mm_prefix_surplus"] == 959
     assert teacher_call["expected_logprob_rows"] == 2
+    restored_contract = TeacherLogprobRequestMetadata.from_dataproto(teacher_call["request_contract_proto"])
+    assert restored_contract.logical_prompt_length == 962
+    assert restored_contract.server_prompt_length == 3
+    assert restored_contract.response_length == 2
     assert teacher_call["chunk"] == [10, 11]
     assert teacher_rows(agent_data) == []
     assert agent_data.extra_fields["skd_pending_turn_state"] == {

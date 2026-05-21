@@ -76,6 +76,19 @@ from verl.workers.config import DistillationConfig, EngineConfig
 from verl.workers.utils.padding import left_right_2_no_padding, no_padding_2_padding
 
 
+def _strip_generated_extra_info_for_union(batch: DataProto) -> None:
+    """
+    Keep dataset-provided extra_info as the sole source of truth during batch
+    union.
+
+    Agent-loop postprocessing may enrich extra_info with reward-derived fields.
+    Those generated dicts intentionally differ from the input batch metadata,
+    while DataProto.union requires overlapping non-tensor entries to match.
+    """
+    if "extra_info" in batch.non_tensor_batch:
+        batch.non_tensor_batch.pop("extra_info")
+
+
 class RolloutDumpEntry(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -944,8 +957,7 @@ class RayPPOTrainer:
 
                 # unpad
                 test_output_gen_batch = unpad_dataproto(test_output_gen_batch_padded, pad_size=pad_size)
-                if "extra_info" in test_output_gen_batch.non_tensor_batch:
-                    test_output_gen_batch.non_tensor_batch.pop("extra_info")
+                _strip_generated_extra_info_for_union(test_output_gen_batch)
 
                 print("validation generation end")
 
@@ -1813,6 +1825,7 @@ class RayPPOTrainer:
                             max_promoted_count=max_promoted_count,
                             pad_token_id=self.tokenizer.pad_token_id,
                         )
+                    _strip_generated_extra_info_for_union(gen_batch_output)
                     batch = batch.union(gen_batch_output)
 
                     if "response_mask" not in batch.batch.keys():

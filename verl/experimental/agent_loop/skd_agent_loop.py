@@ -44,6 +44,7 @@ from verl.experimental.agent_loop.agent_loop import (
     rollout_trace_op,
 )
 from verl.experimental.agent_loop.teacher_fewshot import load_teacher_fewshot_transcript
+from verl.experimental.agent_loop.teacher_prompt import TeacherLogprobRequestContract
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.experimental.async_skd.events import emit_async_skd_event, get_async_skd_event_context
 from verl.experimental.async_skd.state import SkdPartialState
@@ -456,7 +457,6 @@ class SkdAgentLoop(ToolAgentLoop):
             warnings.warn(f"[SKD_CHUNK] logging error: {exc}", stacklevel=2)
 
     def _build_teacher_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Merge teacher-only system guidance into the initial conversation."""
         teacher_messages = deepcopy(messages)
         teacher_system_prompt = getattr(self, "teacher_system_prompt", None)
         if teacher_system_prompt:
@@ -469,8 +469,33 @@ class SkdAgentLoop(ToolAgentLoop):
                     else:
                         merged = teacher_system_prompt
                     teacher_messages[0]["content"] = merged
+                elif isinstance(content, list):
+                    merged_content = deepcopy(content)
+                    if (
+                        merged_content
+                        and isinstance(merged_content[-1], dict)
+                        and merged_content[-1].get("type") == "text"
+                    ):
+                        existing_text = str(merged_content[-1].get("text", "")).rstrip()
+                        merged_content[-1] = {
+                            **merged_content[-1],
+                            "text": (
+                                f"{existing_text}\n\n{teacher_system_prompt}"
+                                if existing_text
+                                else teacher_system_prompt
+                            ),
+                        }
+                    else:
+                        merged_content.append({"type": "text", "text": teacher_system_prompt})
+                    teacher_messages[0]["content"] = merged_content
             else:
-                teacher_messages.insert(0, {"role": "system", "content": teacher_system_prompt})
+                block_mode = any(isinstance(message.get("content"), list) for message in teacher_messages)
+                system_content: str | list[dict[str, Any]]
+                if block_mode:
+                    system_content = [{"type": "text", "text": teacher_system_prompt}]
+                else:
+                    system_content = teacher_system_prompt
+                teacher_messages.insert(0, {"role": "system", "content": system_content})
 
         teacher_fewshot_messages = getattr(self, "teacher_fewshot_messages", None) or []
         if teacher_fewshot_messages:
@@ -1609,15 +1634,17 @@ class SkdAgentLoop(ToolAgentLoop):
                         image_count=_safe_len(multi_modal_data.get("images")),
                     )
                     try:
+                        teacher_request = TeacherLogprobRequestContract.from_prompt_views(
+                            server_prompt_ids=teacher_server_prompt_ids,
+                            logical_prompt_length=len(teacher_server_prompt_ids) + expected_mm_prefix_surplus,
+                            response_ids=chunk,
+                            routing_key=teacher_routing_key,
+                            multi_modal_data=multi_modal_data,
+                        )
                         teacher_ids, teacher_logprobs = (
                             await self.teacher_server_manager.compute_teacher_logprobs_single(
                                 request_id=agent_data.request_id,
-                                sequence_ids=verify_sequence,
-                                logprob_start_len=logprob_start_len,
-                                expected_mm_prefix_surplus=expected_mm_prefix_surplus,
-                                expected_logprob_rows=teacher_logprob_range.expected_logprob_rows,
-                                multi_modal_data=multi_modal_data,
-                                routing_key=teacher_routing_key,
+                                **teacher_request.to_manager_kwargs(),
                             )
                         )
                     except Exception as exc:
@@ -1705,6 +1732,7 @@ class SkdAgentLoop(ToolAgentLoop):
 
                 # 4. Accumulate tokens + teacher logprobs
                 replacement_t0 = time.monotonic()
+                teacher_replacement = None
                 if rejection_pos is not None:
                     accepted_tokens = list(chunk[:rejection_pos])
                     teacher_replacement_idx = rejection_pos
@@ -1734,6 +1762,30 @@ class SkdAgentLoop(ToolAgentLoop):
                     teacher_ids=teacher_ids,
                     teacher_logprobs=teacher_logprobs,
                     rejection_pos=rejection_pos,
+                    extra_fields={
+                        "raw_chunk_text": _tail_text(
+                            _decode_chunk_text(self.tokenizer, list(chunk)),
+                            _SKD_CHUNK_LIVE_TAIL_CHARS,
+                        ),
+                        "verified_chunk_text": _tail_text(
+                            _decode_chunk_text(self.tokenizer, list(new_tokens)),
+                            _SKD_CHUNK_LIVE_TAIL_CHARS,
+                        ),
+                        "turn_text_tail_before": _tail_text(
+                            _decode_chunk_text(self.tokenizer, list(turn_state.tokens)),
+                            _SKD_CHUNK_LIVE_TAIL_CHARS,
+                        ),
+                        "turn_text_tail_after": _tail_text(
+                            _decode_chunk_text(self.tokenizer, list(turn_state.tokens) + list(new_tokens)),
+                            _SKD_CHUNK_LIVE_TAIL_CHARS,
+                        ),
+                        "turn_response_len_before": len(turn_state.tokens),
+                        "turn_response_len_after": len(turn_state.tokens) + len(new_tokens),
+                        "teacher_replacement_token_id": teacher_replacement,
+                        "teacher_replacement_token_text": (
+                            self._safe_decode_token(teacher_replacement) if teacher_replacement is not None else None
+                        ),
+                    },
                 )
                 self._log_teacher_chunk_debug_console(
                     request_id=agent_data.request_id,
@@ -1844,6 +1896,16 @@ class SkdAgentLoop(ToolAgentLoop):
                     committed_prefix_tokens=int(agent_data.extra_fields.get("skd_committed_prefix_tokens", 0)),
                     raw_chunk=list(chunk) if _SKD_CHUNK_TRACE > 0 else None,
                     verified_chunk=list(new_tokens) if _SKD_CHUNK_TRACE > 0 else None,
+                    raw_chunk_text=(
+                        _tail_text(_decode_chunk_text(self.tokenizer, list(chunk)), _SKD_CHUNK_LIVE_TAIL_CHARS)
+                        if _SKD_CHUNK_TRACE > 0
+                        else None
+                    ),
+                    verified_chunk_text=(
+                        _tail_text(_decode_chunk_text(self.tokenizer, list(new_tokens)), _SKD_CHUNK_LIVE_TAIL_CHARS)
+                        if _SKD_CHUNK_TRACE > 0
+                        else None
+                    ),
                     teacher_rows=int(teacher_ids.shape[0]) if _SKD_CHUNK_TRACE > 0 else None,
                 )
                 _append_chunk_live_log(
@@ -1917,10 +1979,27 @@ class SkdAgentLoop(ToolAgentLoop):
         else:
             turn_response_ids = list(agent_data.response_ids)
 
-        # Compute accept rate metric
+        # Finalize typed per-sample SKD metrics.
         total = skd_metrics["accept_count"] + skd_metrics["reject_count"]
-        if total > 0:
-            agent_data.metrics["skd_accept_rate"] = skd_metrics["accept_count"] / total
+        accept_rate_value = skd_metrics["accept_count"] / total if total > 0 else 0.0
+        reject_rate_value = skd_metrics["reject_count"] / total if total > 0 else 0.0
+        chunk_replace_rate_value = (
+            skd_metrics["reject_count"] / skd_metrics["chunk_count"] if skd_metrics["chunk_count"] > 0 else 0.0
+        )
+        tokens_per_chunk_value = len(turn_response_ids) / skd_metrics["chunk_count"] if skd_metrics["chunk_count"] > 0 else 0.0
+        agent_data.metrics["skd"] = {
+            "accept_count": int(skd_metrics["accept_count"]),
+            "reject_count": int(skd_metrics["reject_count"]),
+            "chunk_count": int(skd_metrics["chunk_count"]),
+            "verified_token_count": int(total),
+            "student_gen_ms": float(skd_metrics["student_gen_ms"]),
+            "teacher_verify_ms": float(skd_metrics["teacher_verify_ms"]),
+            "sample_elapsed_ms": float(sample_elapsed_ms),
+            "accept_rate": float(accept_rate_value),
+            "reject_rate": float(reject_rate_value),
+            "chunk_replace_rate": float(chunk_replace_rate_value),
+            "tokens_per_chunk": float(tokens_per_chunk_value),
+        }
 
         # === Per-sample summary log (always emitted via warnings for visibility) ===
         accept_rate = skd_metrics["accept_count"] / total * 100 if total > 0 else 0

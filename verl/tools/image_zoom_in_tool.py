@@ -170,12 +170,14 @@ class ImageZoomInTool(BaseTool):
         self.timeout = config.get("timeout", 30)
 
         self.enable_global_rate_limit = config.get("enable_global_rate_limit", True)
-        self.execution_pool = init_visual_execution_pool(
-            num_workers=self.num_workers,
-            enable_global_rate_limit=self.enable_global_rate_limit,
-            rate_limit=self.rate_limit,
-            mode=PoolMode.ThreadMode,
-        )
+        # NOTE:
+        # This tool executes image cropping inline in `execute()` and does not
+        # dispatch work through `self.execution_pool`. Creating a Ray
+        # VisualExecutionWorker here is therefore unnecessary and has been
+        # observed to produce noisy Ray worker teardown SIGABRTs even when the
+        # actual tool error is only an invalid bbox. Keep the config fields for
+        # compatibility, but avoid creating an unused actor pool.
+        self.execution_pool = None
         logger.info(f"Initialized ImageZoomInTool with config: {config}")
 
     def _validate_bbox(self, left: float, top: float, right: float, bottom: float) -> bool:

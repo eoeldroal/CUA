@@ -1,6 +1,9 @@
 import logging
 import os
 import time
+from typing import Any, Sequence
+
+import numpy as np
 
 from verl.utils.reward_score.math_verify import compute_score as _compute_score_math_verify
 
@@ -51,3 +54,46 @@ def compute_score_math_verify(
                 score,
                 _preview_text(solution_str),
             )
+
+
+def merge_webgym_reward_extra_info(
+    base: dict[str, Any] | None,
+    patch: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge reward extra-info rows using the same shallow semantics as the reward-loop fallback."""
+    merged: dict[str, Any] = {}
+    if isinstance(base, dict):
+        merged.update(base)
+    if isinstance(patch, dict):
+        merged.update(patch)
+    return merged
+
+
+def pack_webgym_reward_extra_infos(
+    reward_extra_infos: Sequence[dict[str, Any] | None],
+    *,
+    template_non_tensor_batch: dict[str, Any] | None = None,
+) -> tuple[dict[str, np.ndarray], list[str]]:
+    """Pack reward extra-info rows into non-tensor batch columns.
+
+    This mirrors the generic fallback path in RewardLoopManager so the math reward module
+    can participate in the same reward-loop protocol without introducing a WebGym schema.
+    """
+    template_non_tensor_batch = template_non_tensor_batch or {}
+    reward_extra_keys = sorted(
+        {
+            key
+            for reward_extra_info in reward_extra_infos
+            if isinstance(reward_extra_info, dict)
+            for key in reward_extra_info
+        }
+    )
+    non_tensor_batch: dict[str, np.ndarray] = {}
+    for key in reward_extra_keys:
+        existing_value = template_non_tensor_batch.get(key)
+        target_dtype = existing_value.dtype if isinstance(existing_value, np.ndarray) else object
+        non_tensor_batch[key] = np.array(
+            [info.get(key) if isinstance(info, dict) else None for info in reward_extra_infos],
+            dtype=target_dtype,
+        )
+    return non_tensor_batch, reward_extra_keys

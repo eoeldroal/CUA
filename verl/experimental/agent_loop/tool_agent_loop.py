@@ -136,6 +136,14 @@ class ToolAgentLoop(AgentLoopBase):
         del agent_data, parse_error
         return AgentState.TERMINATED
 
+    def get_active_tool_schemas(self, extra_info: dict[str, Any] | None = None) -> list[dict] | None:
+        extra_info = extra_info or {}
+        tool_selection = extra_info.get("tool_selection")
+        if tool_selection and self.tools:
+            selected = [self.tools[name] for name in tool_selection if name in self.tools]
+            return [tool.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for tool in selected]
+        return self.tool_schemas
+
     @staticmethod
     def _merge_generation_extra_fields(agent_data: AgentData, output_extra_fields: dict[str, Any] | None) -> None:
         if not output_extra_fields:

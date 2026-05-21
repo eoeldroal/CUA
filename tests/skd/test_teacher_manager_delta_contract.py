@@ -10,6 +10,9 @@ from typing import Any
 import pytest
 import torch
 
+from verl.experimental.agent_loop.teacher_prompt import TeacherLogprobRequestContract, TeacherLogprobRequestMetadata
+from verl.protocol import DataProto
+
 
 class _PlaceholderConfig:
     pass
@@ -32,6 +35,7 @@ class _FakeAsyncLLMServerManager:
         sampling_params: dict[str, Any],
         image_data: Any = None,
         video_data: Any = None,
+        request_contract_proto: Any = None,
     ) -> Any:
         server_id = await self._load_balancer.acquire_server.remote(request_id=request_id)
         try:
@@ -45,6 +49,7 @@ class _FakeAsyncLLMServerManager:
                 sampling_params=sampling_params,
                 image_data=image_data,
                 video_data=video_data,
+                request_contract_proto=request_contract_proto,
             )
         finally:
             self._load_balancer.release_server.remote(server_id=server_id)
@@ -230,6 +235,7 @@ def test_compute_teacher_logprobs_single_accepts_request_id_and_delta_start_len_
         },
         "image_data": ["image"],
         "video_data": ["video"],
+        "request_contract_proto": None,
     }
 
 
@@ -255,6 +261,40 @@ def test_compute_teacher_logprobs_single_forwards_explicit_expected_rows(monkeyp
     assert fake_generate_call["sampling_params"]["prompt_logprobs_start_len"] == 960
     assert fake_generate_call["sampling_params"]["prompt_logprobs_expected_len"] == 3
     assert fake_generate_call["sampling_params"]["expected_mm_prefix_surplus"] == 958
+
+
+def test_compute_teacher_logprobs_single_forwards_request_contract_proto(monkeypatch):
+    expected_ids = [[41, 42], [51, 52]]
+    expected_logprobs = [[-0.1, -0.2], [-0.3, -0.4]]
+    manager, fake_server, _ = _make_manager(monkeypatch, _fake_output(expected_ids, expected_logprobs))
+    request_contract = TeacherLogprobRequestContract(
+        sequence_ids=[1, 2, 3, 4, 5],
+        logprob_start_len=9,
+        expected_logprob_rows=2,
+        expected_mm_prefix_surplus=7,
+        logical_prompt_length=10,
+        server_prompt_length=3,
+        response_length=2,
+    )
+
+    asyncio.run(
+        manager.compute_teacher_logprobs_single(
+            sequence_ids=[1, 2, 3, 4, 5],
+            request_id="req-with-contract",
+            logprob_start_len=9,
+            expected_logprob_rows=2,
+            expected_mm_prefix_surplus=7,
+            request_contract_proto=request_contract.to_dataproto(),
+        )
+    )
+
+    forwarded_proto = fake_server.generate.calls[0]["request_contract_proto"]
+    assert isinstance(forwarded_proto, DataProto)
+    restored = TeacherLogprobRequestMetadata.from_dataproto(forwarded_proto)
+    assert restored.sequence_length == 5
+    assert restored.logical_prompt_length == 10
+    assert restored.server_prompt_length == 3
+    assert restored.response_length == 2
 
 
 def test_compute_teacher_logprobs_single_rejects_wrong_explicit_expected_length(monkeypatch):

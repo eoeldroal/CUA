@@ -176,6 +176,45 @@ def compute_topk_loss(
     return outputs
 
 
+def _compute_actor_entropy_metric(
+    config: ActorConfig,
+    model_output: dict[str, Any],
+    data: TensorDict,
+) -> Metric | None:
+    entropy = model_output.get("entropy")
+    if entropy is None:
+        return None
+
+    entropy = no_padding_2_padding(entropy, data)
+
+    # Mirror ppo_loss() so entropy-only logging uses the same aggregation contract
+    # as the normal actor loss path under TensorDict/TensorClass inputs.
+    config.global_batch_info["dp_size"] = data["dp_size"]
+    config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
+    config.global_batch_info["global_batch_size"] = data["global_batch_size"]
+    config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+
+    response_mask = data.select("response_mask").to_padded_tensor()["response_mask"].to(bool)
+
+    entropy_agg = agg_loss(
+        loss_mat=entropy,
+        loss_mask=response_mask,
+        loss_agg_mode=config.loss_agg_mode,
+        **config.global_batch_info,
+    )
+    metric_aggregation = (
+        AggregationType.SUM
+        if (
+            data["dp_size"] > 1
+            or data["batch_num_tokens"] is not None
+            or data["global_batch_size"] is not None
+            or config.loss_scale_factor is not None
+        )
+        else AggregationType.MEAN
+    )
+    return Metric(value=entropy_agg, aggregation=metric_aggregation)
+
+
 def distillation_ppo_loss(
     config: ActorConfig,
     distillation_config: Optional[DistillationConfig],
@@ -223,6 +262,9 @@ def distillation_ppo_loss(
     distill_loss, distill_metrics = distillation_loss(config, distillation_config, model_output, data)
     if is_supervised_distillation_only(distillation_config):
         policy_metrics = dict(distill_metrics)
+        actor_entropy = _compute_actor_entropy_metric(config, model_output, data)
+        if actor_entropy is not None:
+            policy_metrics["actor/entropy"] = actor_entropy
         policy_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
         return distill_loss, policy_metrics
 

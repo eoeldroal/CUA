@@ -15,13 +15,16 @@ import os
 
 import ray
 from hydra import compose, initialize_config_dir
+import numpy as np
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoTokenizer
 
 from tests.experimental.agent_loop.agent_utils import init_agent_loop_manager
+from verl.experimental.reward_loop.reward_loop import _load_reward_extra_info_merge_fn, _load_reward_extra_info_pack_fn
 from verl.protocol import DataProto
 from verl.trainer.main_ppo import create_rl_sampler
 from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
+from verl.utils.import_utils import load_extern_object
 
 
 def test_agent_reward_loop_standalone():
@@ -98,3 +101,59 @@ def test_agent_reward_loop_standalone():
     print(accuracy)
 
     ray.shutdown()
+
+
+def test_math_verify_reward_module_exposes_reward_loop_compat_hooks():
+    with initialize_config_dir(config_dir=os.path.abspath("verl/trainer/config")):
+        config = compose(config_name="ppo_trainer")
+
+    module_path = "examples/grpo_trainer/reward_fn_math_verify.py"
+    config.reward.custom_reward_function.path = module_path
+    config.reward.custom_reward_function.name = "compute_score_math_verify"
+
+    merge_fn = _load_reward_extra_info_merge_fn(config)
+    pack_fn = _load_reward_extra_info_pack_fn(config)
+    expected_merge_fn = load_extern_object(module_path=module_path, object_name="merge_webgym_reward_extra_info")
+    expected_pack_fn = load_extern_object(module_path=module_path, object_name="pack_webgym_reward_extra_infos")
+
+    assert callable(merge_fn)
+    assert callable(pack_fn)
+    assert merge_fn.__name__ == expected_merge_fn.__name__
+    assert pack_fn.__name__ == expected_pack_fn.__name__
+    assert merge_fn({"base": 1}, {"patch": 2}) == {"base": 1, "patch": 2}
+    packed, keys = pack_fn([{"acc": 1.0}], template_non_tensor_batch={})
+    assert keys == ["acc"]
+    assert packed["acc"].tolist() == [1.0]
+
+
+def test_math_verify_reward_module_pack_and_merge_follow_generic_reward_loop_contract():
+    merge_fn = load_extern_object(
+        module_path="examples/grpo_trainer/reward_fn_math_verify.py",
+        object_name="merge_webgym_reward_extra_info",
+    )
+    pack_fn = load_extern_object(
+        module_path="examples/grpo_trainer/reward_fn_math_verify.py",
+        object_name="pack_webgym_reward_extra_infos",
+    )
+
+    merged = merge_fn(
+        {"acc": 1.0, "source": "base"},
+        {"acc": 0.0, "reason": "mismatch"},
+    )
+    assert merged == {"acc": 0.0, "source": "base", "reason": "mismatch"}
+
+    non_tensor_batch, reward_extra_keys = pack_fn(
+        [
+            {"acc": 1.0},
+            {"acc": 0.0, "reason": "mismatch"},
+            None,
+        ],
+        template_non_tensor_batch={"acc": np.array([0.0], dtype=np.float32)},
+    )
+
+    assert reward_extra_keys == ["acc", "reason"]
+    assert non_tensor_batch["acc"].dtype == np.float32
+    assert non_tensor_batch["acc"][:2].tolist() == [1.0, 0.0]
+    assert np.isnan(non_tensor_batch["acc"][2])
+    assert non_tensor_batch["reason"].dtype == object
+    assert non_tensor_batch["reason"].tolist() == [None, "mismatch", None]

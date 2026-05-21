@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from omegaconf import OmegaConf
+from tensordict import TensorDict
 
 from verl.trainer.distillation.losses import distillation_ppo_loss
 from verl.trainer.distillation.losses import compute_distillation_loss_range
 from verl.trainer.ppo.core_algos import AdvantageEstimator
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+from verl.utils.metric import Metric
 
 
 def test_distillation_ppo_loss_skips_ppo_path_for_supervised_distillation(monkeypatch):
@@ -23,7 +26,7 @@ def test_distillation_ppo_loss_skips_ppo_path_for_supervised_distillation(monkey
     monkeypatch.setattr("verl.trainer.distillation.losses.distillation_loss", _fake_distillation_loss)
     monkeypatch.setattr("verl.trainer.distillation.losses.ppo_loss", _unexpected_ppo_loss)
 
-    config = SimpleNamespace()
+    config = SimpleNamespace(loss_agg_mode="token-mean", loss_scale_factor=None, global_batch_info={})
     distillation_config = SimpleNamespace(
         enabled=True,
         distillation_loss=SimpleNamespace(
@@ -32,17 +35,108 @@ def test_distillation_ppo_loss_skips_ppo_path_for_supervised_distillation(monkey
             distillation_loss_coef=1.0,
         ),
     )
+    data = {
+        "prompts": torch.tensor([[11, 12]], dtype=torch.long),
+        "responses": torch.tensor([[21, 22]], dtype=torch.long),
+        "attention_mask": torch.tensor([[1, 1, 1, 1]], dtype=torch.bool),
+        "response_mask": torch.tensor([[1, 1]], dtype=torch.bool),
+        "dp_size": 1,
+        "batch_num_tokens": None,
+        "global_batch_size": None,
+    }
 
     policy_loss, policy_metrics = distillation_ppo_loss(
         config=config,
         distillation_config=distillation_config,
-        model_output={},
-        data={},
+        model_output={"entropy": torch.tensor([0.0, 1.0, 3.0, 9.0])},
+        data=data,
     )
 
     assert torch.equal(policy_loss, distill_loss)
     assert "distillation/mock" in policy_metrics
     assert "distillation/loss" in policy_metrics
+    assert isinstance(policy_metrics["actor/entropy"], Metric)
+    assert policy_metrics["actor/entropy"].aggregate() == pytest.approx(2.0)
+
+
+def test_distillation_ppo_loss_skips_entropy_metric_when_actor_forward_did_not_compute_it(monkeypatch):
+    distill_loss = torch.tensor(1.5)
+
+    def _fake_distillation_loss(*args, **kwargs):
+        return distill_loss, {}
+
+    monkeypatch.setattr("verl.trainer.distillation.losses.distillation_loss", _fake_distillation_loss)
+
+    config = SimpleNamespace(loss_agg_mode="token-mean", loss_scale_factor=None, global_batch_info={})
+    distillation_config = SimpleNamespace(
+        enabled=True,
+        distillation_loss=SimpleNamespace(
+            use_task_rewards=False,
+            use_policy_gradient=False,
+            distillation_loss_coef=1.0,
+        ),
+    )
+    data = {
+        "prompts": torch.tensor([[11, 12]], dtype=torch.long),
+        "responses": torch.tensor([[21, 22]], dtype=torch.long),
+        "attention_mask": torch.tensor([[1, 1, 1, 1]], dtype=torch.bool),
+        "response_mask": torch.tensor([[1, 1]], dtype=torch.bool),
+        "dp_size": 1,
+        "batch_num_tokens": None,
+        "global_batch_size": None,
+    }
+
+    policy_loss, policy_metrics = distillation_ppo_loss(
+        config=config,
+        distillation_config=distillation_config,
+        model_output={},
+        data=data,
+    )
+
+    assert torch.equal(policy_loss, distill_loss)
+    assert "actor/entropy" not in policy_metrics
+
+
+def test_distillation_ppo_loss_entropy_metric_works_with_tensordict_batch_info(monkeypatch):
+    distill_loss = torch.tensor(1.5)
+
+    def _fake_distillation_loss(*args, **kwargs):
+        return distill_loss, {}
+
+    monkeypatch.setattr("verl.trainer.distillation.losses.distillation_loss", _fake_distillation_loss)
+
+    config = SimpleNamespace(loss_agg_mode="token-mean", loss_scale_factor=None, global_batch_info={})
+    distillation_config = SimpleNamespace(
+        enabled=True,
+        distillation_loss=SimpleNamespace(
+            use_task_rewards=False,
+            use_policy_gradient=False,
+            distillation_loss_coef=1.0,
+        ),
+    )
+    data = TensorDict(
+        {
+            "prompts": torch.tensor([[11, 12]], dtype=torch.long),
+            "responses": torch.tensor([[21, 22]], dtype=torch.long),
+            "attention_mask": torch.tensor([[1, 1, 1, 1]], dtype=torch.bool),
+            "response_mask": torch.tensor([[1, 1]], dtype=torch.bool),
+            "dp_size": torch.tensor([1]),
+            "batch_num_tokens": torch.tensor([2]),
+            "global_batch_size": torch.tensor([1]),
+        },
+        batch_size=[1],
+    )
+
+    policy_loss, policy_metrics = distillation_ppo_loss(
+        config=config,
+        distillation_config=distillation_config,
+        model_output={"entropy": torch.tensor([0.0, 1.0, 3.0, 9.0])},
+        data=data,
+    )
+
+    assert torch.equal(policy_loss, distill_loss)
+    assert isinstance(policy_metrics["actor/entropy"], Metric)
+    assert policy_metrics["actor/entropy"].aggregate() == pytest.approx(2.0)
 
 
 def test_distillation_loss_range_handles_padding_only_rows():

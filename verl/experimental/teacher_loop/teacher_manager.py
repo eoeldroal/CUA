@@ -22,6 +22,7 @@ from omegaconf import DictConfig
 from torch.nn import functional as F
 
 from verl.experimental.agent_loop import AsyncLLMServerManager
+from verl.protocol import DataProto
 from verl.utils.config import omega_conf_to_dataclass
 from verl.workers.config import (
     DistillationConfig,
@@ -171,6 +172,7 @@ class AsyncTeacherLLMServerManager:
         logprob_start_len: int = 0,
         expected_mm_prefix_surplus: Optional[int] = None,
         expected_logprob_rows: Optional[int] = None,
+        request_contract_proto: Optional[DataProto] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute teacher log probabilities for a single unpadded sequence."""
         multi_modal_data = multi_modal_data or {}
@@ -220,6 +222,7 @@ class AsyncTeacherLLMServerManager:
             sampling_params=sampling_params,
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
+            request_contract_proto=request_contract_proto,
         )
         generate_ms = (time.monotonic() - generate_t0) * 1000
         prompt_ids_rows = teacher_output.extra_fields.get("prompt_ids", [])

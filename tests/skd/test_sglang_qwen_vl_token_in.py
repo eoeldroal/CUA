@@ -8,6 +8,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from sglang.srt.multimodal.processors import qwen_vl as qwen_vl_module
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+from verl.workers.rollout.utils import build_sglang_prompt_token_contract
 
 
 def _build_test_processor() -> QwenVLImageProcessor:
@@ -29,6 +30,38 @@ def _build_test_processor() -> QwenVLImageProcessor:
     processor.audio_start_token_id = None
     processor.video_config = {}
     return processor
+
+
+def test_build_sglang_prompt_token_contract_compacts_qwen_vl_multimodal_prompt_ids():
+    processor = _build_test_processor()
+    expanded_prompt_ids = [5, 7, 42, 42, 42, 8, 6]
+
+    contract = build_sglang_prompt_token_contract(
+        expanded_prompt_ids,
+        processor,
+        has_image_data=True,
+        has_video_data=False,
+    )
+
+    assert contract.logical_prompt_ids == expanded_prompt_ids
+    assert contract.request_prompt_ids == [5, 7, 42, 8, 6]
+    assert contract.multimodal_surplus == 2
+
+
+def test_build_sglang_prompt_token_contract_leaves_text_only_prompts_unchanged():
+    processor = _build_test_processor()
+    prompt_ids = [11, 12, 13]
+
+    contract = build_sglang_prompt_token_contract(
+        prompt_ids,
+        processor,
+        has_image_data=False,
+        has_video_data=False,
+    )
+
+    assert contract.logical_prompt_ids == prompt_ids
+    assert contract.request_prompt_ids == prompt_ids
+    assert contract.multimodal_surplus == 0
 
 
 @pytest.mark.asyncio

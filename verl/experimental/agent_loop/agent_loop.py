@@ -34,6 +34,15 @@ from tensordict import TensorDict
 from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.prometheus_utils import update_prometheus_config
+from verl.experimental.agent_loop.teacher_prompt import (
+    build_teacher_messages,
+    load_teacher_fewshot,
+    load_teacher_system_prompt,
+    TeacherLogprobRequestContract,
+    TeacherLogprobRows,
+    TeacherPromptBuildResult,
+    teacher_images_with_runtime,
+)
 from verl.experimental.agent_loop.utils import resolve_config_path
 from verl.experimental.async_skd.events import emit_async_skd_event
 from verl.experimental.teacher_loop import MultiTeacherModelManager
@@ -52,6 +61,7 @@ from verl.utils.rollout_trace import (
     rollout_trace_op,
 )
 from verl.utils.tokenizer import normalize_token_ids
+from verl.workers.rollout.utils import build_sglang_prompt_token_contract
 from verl.workers.config import (
     DistillationConfig,
     DistillationLossConfig,
@@ -93,6 +103,15 @@ EXPORTED_EXTRA_FIELD_DEFAULTS = {
     "extras": None,
     "tool_parse_error_retry_count": 0,
 }
+
+
+def _normalize_non_tensor_scalar(value: Any) -> Any:
+    if hasattr(value, "item") and not isinstance(value, (list, tuple, dict, str, bytes)):
+        try:
+            return value.item()
+        except Exception:
+            return value
+    return value
 
 
 def _trace_async_skd(stage: str, **fields: Any) -> None:
@@ -274,6 +293,7 @@ class AsyncLLMServerManager:
         sampling_params: dict[str, Any],
         image_data: Optional[list[Any]] = None,
         video_data: Optional[list[Any]] = None,
+        request_contract_proto: DataProto | None = None,
         **kwargs: Any,
     ) -> TokenOutput | DiffusionOutput:
         """Generate tokens from prompt ids.
@@ -332,6 +352,7 @@ class AsyncLLMServerManager:
                 sampling_params=sampling_params,
                 image_data=image_data,
                 video_data=video_data,
+                request_contract_proto=request_contract_proto,
                 **kwargs,
             )
             remote_ms = (time.monotonic() - remote_t0) * 1000
@@ -387,6 +408,22 @@ class AsyncLLMServerManager:
             self._release_server(server_id)
 
 
+class SkdLoopMetrics(BaseModel):
+    """Explicit per-sample SKD metrics carried through AgentLoopOutput."""
+
+    accept_count: int = 0
+    reject_count: int = 0
+    chunk_count: int = 0
+    verified_token_count: int = 0
+    student_gen_ms: float = 0.0
+    teacher_verify_ms: float = 0.0
+    sample_elapsed_ms: float = 0.0
+    accept_rate: float = 0.0
+    reject_rate: float = 0.0
+    chunk_replace_rate: float = 0.0
+    tokens_per_chunk: float = 0.0
+
+
 class AgentLoopMetrics(BaseModel):
     """Agent loop performance metrics."""
 
@@ -394,6 +431,7 @@ class AgentLoopMetrics(BaseModel):
     tool_calls: float = 0.0
     compute_score: float = 0.0
     num_preempted: int = -1  # -1 means not available
+    skd: SkdLoopMetrics | None = None
 
 
 class AgentLoopOutput(BaseModel):
@@ -852,6 +890,10 @@ class AgentLoopBase(ABC):
         """
         raise NotImplementedError
 
+    def get_active_tool_schemas(self, extra_info: dict[str, Any] | None = None) -> list[dict] | None:
+        del extra_info
+        return None
+
 
 """Agent loop registry: key is agent_name, value is a dict of agent loop config
 used by hydra.utils.instantiate to initialize agent loop instance.
@@ -912,6 +954,12 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
             self.distillation_config: DistillationConfig = omega_conf_to_dataclass(self.distillation_config)
             self.distillation_loss_config: DistillationLossConfig = self.distillation_config.distillation_loss
             self.teacher_key: str = self.distillation_config.teacher_key
+            self.teacher_system_prompt_path = self.distillation_config.skd.teacher_system_prompt_path
+            self.teacher_fewshot_path = self.distillation_config.skd.teacher_fewshot_path
+            self.teacher_system_prompt = load_teacher_system_prompt(self.teacher_system_prompt_path)
+            self.teacher_fewshot_messages, self.teacher_fewshot_images = load_teacher_fewshot(
+                self.teacher_fewshot_path
+            )
 
             if not teacher_servers:
                 raise ValueError("Distillation is enabled but no teacher servers were provided.")
@@ -927,6 +975,11 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
                 )
         else:
             self.teacher_server_manager = None
+            self.teacher_system_prompt_path = None
+            self.teacher_fewshot_path = None
+            self.teacher_system_prompt = None
+            self.teacher_fewshot_messages = []
+            self.teacher_fewshot_images = None
 
         # for recipe to change
         if not hasattr(self, "server_manager"):
@@ -962,6 +1015,73 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
             trace_config.get("max_samples_per_step_per_worker", None),
         )
         self._agent_loop_instances: dict[str, AgentLoopBase] = {}
+
+    def _teacher_only_guidance_enabled(self) -> bool:
+        return bool(self.teacher_system_prompt or self.teacher_fewshot_messages)
+
+    def _teacher_request_overflows(
+        self,
+        *,
+        sequence_len: int,
+        routing_key: Any = None,
+    ) -> tuple[bool, int | None, int]:
+        required_len = sequence_len + 1
+        max_model_len = self.teacher_server_manager.max_model_len_for_routing_key(routing_key)
+        if max_model_len is None:
+            return False, None, required_len
+        return required_len > max_model_len, max_model_len, required_len
+
+    async def _build_teacher_prompt_request(
+        self,
+        *,
+        output: AgentLoopOutput,
+        sample_kwargs: dict[str, Any],
+        agent_name: str,
+    ) -> TeacherPromptBuildResult:
+        raw_prompt = _normalize_non_tensor_scalar(sample_kwargs.get("raw_prompt"))
+        if isinstance(raw_prompt, np.ndarray):
+            raw_prompt = raw_prompt.tolist()
+        if not isinstance(raw_prompt, list):
+            raise ValueError(
+                "Teacher-only guidance requires sample_kwargs['raw_prompt'] to be a message list, "
+                f"got {type(raw_prompt).__name__}."
+            )
+
+        agent_loop = self._get_or_create_agent_loop(agent_name)
+        extra_info = _normalize_non_tensor_scalar(sample_kwargs.get("extra_info")) or {}
+        if not isinstance(extra_info, dict):
+            extra_info = {}
+        teacher_messages = build_teacher_messages(
+            raw_prompt,
+            teacher_system_prompt=self.teacher_system_prompt,
+            teacher_fewshot_messages=self.teacher_fewshot_messages,
+        )
+        runtime_multi_modal = output.multi_modal_data or {}
+        teacher_images = teacher_images_with_runtime(
+            self.teacher_fewshot_images,
+            runtime_multi_modal.get("images"),
+        )
+        teacher_videos = runtime_multi_modal.get("videos")
+        teacher_prompt_ids = await agent_loop.apply_chat_template(
+            teacher_messages,
+            tools=agent_loop.get_active_tool_schemas(extra_info),
+            images=teacher_images,
+            videos=teacher_videos,
+        )
+        prompt_contract = build_sglang_prompt_token_contract(
+            teacher_prompt_ids,
+            self.processor,
+            has_image_data=bool(teacher_images),
+            has_video_data=bool(teacher_videos),
+        )
+        return TeacherPromptBuildResult(
+            messages=teacher_messages,
+            logical_prompt_ids=prompt_contract.logical_prompt_ids,
+            server_prompt_ids=prompt_contract.request_prompt_ids,
+            multimodal_surplus=prompt_contract.multimodal_surplus,
+            images=teacher_images,
+            videos=teacher_videos,
+        )
 
     async def generate_sequences(self, batch: DataProto) -> DataProto:
         """Generate sequences from agent loop.
@@ -1468,28 +1588,12 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
                 )
             if response_len == 0:
                 return
-            topk = len(teacher_ids_list[0])
-            zero_ids = [0] * topk
-            zero_logprobs = [0.0] * topk
-            response_teacher_ids = [list(row) for row in teacher_ids_list]
-            response_teacher_logprobs = [list(row) for row in teacher_logprobs_list]
-
-            full_ids = [list(zero_ids) for _ in range(prompt_len - 1)]
-            full_logprobs = [list(zero_logprobs) for _ in range(prompt_len - 1)]
-            full_ids.extend(response_teacher_ids)
-            full_logprobs.extend(response_teacher_logprobs)
-            full_ids.append(list(zero_ids))
-            full_logprobs.append(list(zero_logprobs))
-
-            expected_len = prompt_len + response_len
-            if len(full_ids) != expected_len or len(full_logprobs) != expected_len:
-                raise ValueError(
-                    "SKD teacher rows must align to prompt + response length after adaptation, "
-                    f"got ids={len(full_ids)}, logprobs={len(full_logprobs)}, expected={expected_len}."
-                )
-
-            output.extra_fields["teacher_ids"] = torch.tensor(full_ids, dtype=torch.int32)
-            output.extra_fields["teacher_logprobs"] = torch.tensor(full_logprobs)
+            teacher_ids, teacher_logprobs = TeacherLogprobRows(
+                ids=torch.tensor(teacher_ids_list, dtype=torch.int32),
+                logprobs=torch.tensor(teacher_logprobs_list),
+            ).to_full_sequence_layout(prompt_length=prompt_len, response_length=response_len)
+            output.extra_fields["teacher_ids"] = teacher_ids
+            output.extra_fields["teacher_logprobs"] = teacher_logprobs
             return
 
         if self.distillation_enabled and not validate:
@@ -1498,12 +1602,60 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
                 routing_value = sample_kwargs.get(self.teacher_key)
                 if routing_value is not None:
                     # Non-tensor batch values arrive as 0-d numpy objects / arrays; normalize to Python.
-                    routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
-            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
-                sequence_ids=prompt_ids + response_ids,
-                multi_modal_data=output.multi_modal_data,
-                routing_key=routing_key,
-            )
+                    routing_key = _normalize_non_tensor_scalar(routing_value)
+            if self._teacher_only_guidance_enabled():
+                if sample_kwargs is None:
+                    raise ValueError("Teacher-only guidance requires sample_kwargs during teacher logprob computation.")
+                agent_name = _normalize_non_tensor_scalar(sample_kwargs.get("agent_name"))
+                if not isinstance(agent_name, str) or not agent_name:
+                    raise ValueError(
+                        "Teacher-only guidance requires a concrete agent_name in sample_kwargs, "
+                        f"got {agent_name!r}."
+                    )
+                teacher_prompt_request = await self._build_teacher_prompt_request(
+                    output=output,
+                    sample_kwargs=sample_kwargs,
+                    agent_name=agent_name,
+                )
+                teacher_sequence_ids = list(teacher_prompt_request.server_prompt_ids) + list(response_ids)
+                teacher_overflow, teacher_max_model_len, teacher_required_len = self._teacher_request_overflows(
+                    sequence_len=len(teacher_sequence_ids),
+                    routing_key=routing_key,
+                )
+                if teacher_overflow:
+                    raise ValueError(
+                        "Teacher-only guidance exceeds teacher context budget: "
+                        f"required_len={teacher_required_len}, max_model_len={teacher_max_model_len}, "
+                        f"teacher_prompt_len={len(teacher_prompt_request.logical_prompt_ids)}, "
+                        f"teacher_server_prompt_len={len(teacher_prompt_request.server_prompt_ids)}, "
+                        f"response_len={len(response_ids)}."
+                )
+                teacher_request = TeacherLogprobRequestContract.from_prompt_views(
+                    server_prompt_ids=teacher_prompt_request.server_prompt_ids,
+                    logical_prompt_length=len(teacher_prompt_request.logical_prompt_ids),
+                    response_ids=response_ids,
+                    routing_key=routing_key,
+                    multi_modal_data={
+                        "images": teacher_prompt_request.images,
+                        "videos": teacher_prompt_request.videos,
+                    },
+                )
+                teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+                    **teacher_request.to_manager_kwargs(),
+                )
+                teacher_ids, teacher_logprobs = TeacherLogprobRows(
+                    ids=teacher_ids,
+                    logprobs=teacher_logprobs,
+                ).to_full_sequence_layout(
+                    prompt_length=len(prompt_ids),
+                    response_length=len(response_ids),
+                )
+            else:
+                teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+                    sequence_ids=prompt_ids + response_ids,
+                    multi_modal_data=output.multi_modal_data,
+                    routing_key=routing_key,
+                )
             output.extra_fields["teacher_ids"] = teacher_ids
             output.extra_fields["teacher_logprobs"] = teacher_logprobs
 
@@ -1828,12 +1980,13 @@ class AgentLoopManager:
         output.meta_info = {"timing": timing, **outputs[0].meta_info}
         return output
 
-    def _performance_metrics(self, metrics: list[list[dict[str, str]]], output: DataProto) -> dict[str, float]:
+    def _performance_metrics(self, metrics: list[list[dict[str, Any]]], output: DataProto) -> dict[str, float]:
         timing = {}
-        t_generate_sequences = np.array([metric["generate_sequences"] for chunk in metrics for metric in chunk])
-        t_tool_calls = np.array([metric["tool_calls"] for chunk in metrics for metric in chunk])
-        t_compute_score = np.array([metric.get("compute_score", 0.0) for chunk in metrics for metric in chunk])
-        num_preempted = np.array([metric["num_preempted"] for chunk in metrics for metric in chunk])
+        flat_metrics = [metric for chunk in metrics for metric in chunk]
+        t_generate_sequences = np.array([metric["generate_sequences"] for metric in flat_metrics])
+        t_tool_calls = np.array([metric["tool_calls"] for metric in flat_metrics])
+        t_compute_score = np.array([metric.get("compute_score", 0.0) for metric in flat_metrics])
+        num_preempted = np.array([metric["num_preempted"] for metric in flat_metrics])
         timing["agent_loop/num_preempted/min"] = num_preempted.min()
         timing["agent_loop/num_preempted/max"] = num_preempted.max()
         timing["agent_loop/num_preempted/mean"] = num_preempted.mean()
@@ -1859,6 +2012,55 @@ class AgentLoopManager:
             attention_mask = output.batch["attention_mask"][slowest]
             timing["agent_loop/slowest/prompt_length"] = attention_mask[:prompt_length].sum().item()
             timing["agent_loop/slowest/response_length"] = attention_mask[prompt_length:].sum().item()
+
+        skd_metrics = [metric.get("skd") for metric in flat_metrics if metric.get("skd") is not None]
+        if skd_metrics:
+            accept_count = np.asarray([metric["accept_count"] for metric in skd_metrics], dtype=np.float64)
+            reject_count = np.asarray([metric["reject_count"] for metric in skd_metrics], dtype=np.float64)
+            chunk_count = np.asarray([metric["chunk_count"] for metric in skd_metrics], dtype=np.float64)
+            verified_token_count = np.asarray(
+                [metric["verified_token_count"] for metric in skd_metrics],
+                dtype=np.float64,
+            )
+            student_gen_ms = np.asarray([metric["student_gen_ms"] for metric in skd_metrics], dtype=np.float64)
+            teacher_verify_ms = np.asarray([metric["teacher_verify_ms"] for metric in skd_metrics], dtype=np.float64)
+            sample_elapsed_ms = np.asarray([metric["sample_elapsed_ms"] for metric in skd_metrics], dtype=np.float64)
+            accept_rate = np.asarray([metric["accept_rate"] for metric in skd_metrics], dtype=np.float64)
+            reject_rate = np.asarray([metric["reject_rate"] for metric in skd_metrics], dtype=np.float64)
+            chunk_replace_rate = np.asarray(
+                [metric["chunk_replace_rate"] for metric in skd_metrics],
+                dtype=np.float64,
+            )
+            tokens_per_chunk = np.asarray([metric["tokens_per_chunk"] for metric in skd_metrics], dtype=np.float64)
+
+            def _record_skd_metric(name: str, values: np.ndarray, *, emit_sum: bool = False) -> None:
+                prefix = f"agent_loop/skd/{name}"
+                timing[f"{prefix}/mean"] = float(values.mean())
+                timing[f"{prefix}/min"] = float(values.min())
+                timing[f"{prefix}/max"] = float(values.max())
+                if emit_sum:
+                    timing[f"{prefix}/sum"] = float(values.sum())
+
+            _record_skd_metric("accept_count", accept_count, emit_sum=True)
+            _record_skd_metric("reject_count", reject_count, emit_sum=True)
+            _record_skd_metric("chunk_count", chunk_count, emit_sum=True)
+            _record_skd_metric("verified_token_count", verified_token_count, emit_sum=True)
+            _record_skd_metric("student_gen_ms", student_gen_ms)
+            _record_skd_metric("teacher_verify_ms", teacher_verify_ms)
+            _record_skd_metric("sample_elapsed_ms", sample_elapsed_ms)
+            _record_skd_metric("accept_rate", accept_rate)
+            _record_skd_metric("reject_rate", reject_rate)
+            _record_skd_metric("chunk_replace_rate", chunk_replace_rate)
+            _record_skd_metric("tokens_per_chunk", tokens_per_chunk)
+
+            weighted_verified = float(verified_token_count.sum())
+            if weighted_verified > 0:
+                timing["agent_loop/skd/accept_rate_weighted"] = float(accept_count.sum() / weighted_verified)
+                timing["agent_loop/skd/reject_rate_weighted"] = float(reject_count.sum() / weighted_verified)
+
+            weighted_chunks = float(chunk_count.sum())
+            if weighted_chunks > 0:
+                timing["agent_loop/skd/chunk_replace_rate_weighted"] = float(reject_count.sum() / weighted_chunks)
 
         return timing
 

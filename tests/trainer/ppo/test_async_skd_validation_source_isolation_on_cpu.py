@@ -7,7 +7,7 @@ import torch
 from omegaconf import OmegaConf
 
 from verl.protocol import DataProto
-from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+from verl.trainer.ppo.ray_trainer import RayPPOTrainer, _strip_generated_extra_info_for_union
 
 
 def _object_array(values: list[object]) -> np.ndarray:
@@ -133,6 +133,7 @@ def _make_trainer_for_validation_source_isolation() -> tuple[
     trainer.tokenizer = _TokenizerStub()
     trainer.global_steps = 10
     trainer.use_rm = False
+    trainer.reward_loop_manager = None
     trainer.validation_generations_logger = SimpleNamespace(log=lambda *args, **kwargs: None)
     trainer.val_dataloader = [_make_validation_batch_dict()]
     trainer._val_metrics_update = lambda *args, **kwargs: {"validation/mock": 1.0}
@@ -171,6 +172,7 @@ def _make_trainer_for_validation_extra_info_union() -> tuple[
     trainer.tokenizer = _TokenizerStub()
     trainer.global_steps = 10
     trainer.use_rm = False
+    trainer.reward_loop_manager = None
     trainer.validation_generations_logger = SimpleNamespace(log=lambda *args, **kwargs: None)
     trainer.val_dataloader = [_make_validation_batch_dict_with_extra_info()]
     trainer._val_metrics_update = lambda *args, **kwargs: {"validation/mock": 1.0}
@@ -252,6 +254,39 @@ def test_validate_ignores_generated_extra_info_when_unioning_batches(monkeypatch
     assert manager.flush_seen_sources == [source]
     assert manager.generate_seen_sources == [None]
     assert seen_extra_info["extra_info"] == [{"task_id": "demo-task", "seed": 7}]
+
+
+def test_training_union_ignores_generated_extra_info_copy():
+    input_batch = DataProto.from_dict(
+        tensors={
+            "prompts": torch.tensor([[101, 102]], dtype=torch.long),
+        },
+        non_tensors={
+            "extra_info": [{"task_id": "demo-task", "seed": 7}],
+            "uid": ["sample-0"],
+        },
+    )
+    generated_batch = DataProto.from_dict(
+        tensors={
+            "responses": torch.tensor([[7, 7]], dtype=torch.long),
+        },
+        non_tensors={
+            "extra_info": [
+                {
+                    "task_id": "demo-task",
+                    "seed": 7,
+                    "web_osgym_env_reward_score": 1.0,
+                    "web_osgym_format_reward": 0.4,
+                }
+            ],
+        },
+    )
+
+    _strip_generated_extra_info_for_union(generated_batch)
+    merged = input_batch.union(generated_batch)
+
+    assert merged.non_tensor_batch["extra_info"].tolist() == [{"task_id": "demo-task", "seed": 7}]
+    assert torch.equal(merged.batch["responses"], torch.tensor([[7, 7]], dtype=torch.long))
 
 
 class _TrainDataloaderStub:
