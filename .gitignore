@@ -138,3 +138,13 @@ flash_attn-2.8.1+cu12torch2.8cxx11abiFALSE-cp312-cp312-linux_x86_64.whl.1
 flash_attn-2.8.1+cu12torch2.8cxx11abiFALSE-cp312-cp312-linux_x86_64.whl.2
 nohup.out
 nohup.out
+
+# local experiment artifacts
+.pytest_tmp/
+.tmp_evalkit_smoke/
+conda-packs/
+data/
+miniconda3/
+runs/
+*.out
+Miniconda3-latest-Linux-x86_64.sh
