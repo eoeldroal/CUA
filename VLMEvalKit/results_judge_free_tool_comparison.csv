@@ -1,0 +1,3 @@
+Model,VStarBench_Overall,VStarBench_direct_attributes,VStarBench_relative_position,HRBench4K_all,HRBench4K_cross,HRBench4K_single,HRBench8K_all,HRBench8K_cross,HRBench8K_single
+Base 2B + tool,58.64,56.52,61.84,63.00,50.75,75.25,54.12,44.00,64.25
+Trained 2B + tool,65.97,66.09,65.79,66.63,53.00,80.25,59.63,51.50,67.75

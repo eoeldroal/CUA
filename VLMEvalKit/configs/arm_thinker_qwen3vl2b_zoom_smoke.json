@@ -1,0 +1,28 @@
+{
+  "model": {
+    "Qwen3VL2B_ARM_Zoom_Smoke": {
+      "class": "ARM_thinker",
+      "mode": "agent",
+      "agent_repo_root": "/NHNHOME/OSWorld/external/ARM-Thinker",
+      "model": "/NHNHOME/OSWorld/checkpoints/Qwen3-VL-2B-Thinking",
+      "api_base": "http://127.0.0.1:30000/v1/chat/completions",
+      "key": "EMPTY",
+      "retry": 1,
+      "timeout": 300,
+      "temperature": 0.0,
+      "max_tokens": 8192,
+      "max_round": 6,
+      "max_tool_response_length": 4096,
+      "tool_config_path": "/NHNHOME/OSWorld/VLMEvalKit/image_zoom_in_tool_benchmark.yaml",
+      "use_role_tool": false,
+      "system_template_type": "CommonSystemTemplate",
+      "extra_pt": "\n\n**Important Requirement:**\nThe given image is `original_image`. You must output your reasoning inside `<think>...</think>`. After reasoning, either output the final answer within `<answer>...</answer>` or call a tool within `<tool_call>...</tool_call>`. You must call a tool at least once in this smoke test, and only one tool per turn. Every `bbox_2d` must use absolute pixel coordinates on `original_image`."
+    }
+  },
+  "data": {
+    "VStarBench": {
+      "class": "ImageMCQDataset",
+      "dataset": "VStarBench"
+    }
+  }
+}

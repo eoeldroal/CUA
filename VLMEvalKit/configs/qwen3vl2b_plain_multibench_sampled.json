@@ -1,0 +1,52 @@
+{
+  "model": {
+    "Qwen3VL2B_Thinking_Plain_Sampled_MultiBench": {
+      "class": "LMDeployAPI",
+      "model": "/NHNHOME/OSWorld/checkpoints/Qwen3-VL-2B-Thinking",
+      "api_base": "http://127.0.0.1:30000/v1/chat/completions",
+      "key": "EMPTY",
+      "retry": 1,
+      "timeout": 300,
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 20,
+      "repetition_penalty": 1.0,
+      "presence_penalty": 0.0,
+      "max_tokens": 8192
+    }
+  },
+  "data": {
+    "HRBench4K": {
+      "class": "HRBenchDataset",
+      "dataset": "HRBench4K"
+    },
+    "HRBench8K": {
+      "class": "HRBenchDataset",
+      "dataset": "HRBench8K"
+    },
+    "ScreenSpot_Pro_Development": {
+      "class": "ScreenSpot_Pro",
+      "dataset": "ScreenSpot_Pro_Development"
+    },
+    "ScreenSpot_Pro_Creative": {
+      "class": "ScreenSpot_Pro",
+      "dataset": "ScreenSpot_Pro_Creative"
+    },
+    "ScreenSpot_Pro_CAD": {
+      "class": "ScreenSpot_Pro",
+      "dataset": "ScreenSpot_Pro_CAD"
+    },
+    "ScreenSpot_Pro_Scientific": {
+      "class": "ScreenSpot_Pro",
+      "dataset": "ScreenSpot_Pro_Scientific"
+    },
+    "ScreenSpot_Pro_Office": {
+      "class": "ScreenSpot_Pro",
+      "dataset": "ScreenSpot_Pro_Office"
+    },
+    "ScreenSpot_Pro_OS": {
+      "class": "ScreenSpot_Pro",
+      "dataset": "ScreenSpot_Pro_OS"
+    }
+  }
+}
