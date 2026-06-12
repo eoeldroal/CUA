@@ -675,7 +675,14 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
         #   Note: π_old computed once per data batch, serves as stable reference during mini-batch updates
         rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
-        if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+        from verl.experimental.fully_async_policy.hpt_training import (
+            apply_hpt_rollout_logprob_anchor,
+            should_use_hpt_rollout_logprob_anchor,
+        )
+
+        if should_use_hpt_rollout_logprob_anchor(self.config, batch):
+            metrics.update(apply_hpt_rollout_logprob_anchor(batch))
+        elif bypass_recomputing_logprobs:  # Use `rollout_log_probs`
             from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
 
             apply_bypass_mode(

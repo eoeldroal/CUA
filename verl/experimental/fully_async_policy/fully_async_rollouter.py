@@ -32,6 +32,7 @@ from verl.experimental.fully_async_policy.detach_utils import (
     prepare_single_generation_data,
     safe_create_task,
 )
+from verl.experimental.fully_async_policy.hpt_gate import assign_training_group_uid, build_hpt_rollout_gate
 from verl.experimental.fully_async_policy.message_queue import MessageQueueClient
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 from verl.single_controller.ray import RayWorkerGroup
@@ -242,6 +243,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         # cpu case use cpu_cores; io case use cpu_cores*2
         self.validate_executor = ThreadPoolExecutor(max_workers=cpu_cores)
         self.validate_task = None
+        self.hpt_rollout_gate = build_hpt_rollout_gate(config)
 
     def _init_async_objects(self):
         # Initialize asyncio synchronization primitives.
@@ -611,8 +613,9 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
     async def _process_single_sample_streaming(self, rollout_sample: RolloutSample):
         """Process a single sample streamingly"""
         # Calling asynchronous generation methods
+        source_batch = rollout_sample.full_batch
         try:
-            ret = await self.async_rollout_manager.generate_sequences_single(rollout_sample.full_batch)
+            ret = await self.async_rollout_manager.generate_sequences_single(source_batch)
         except Exception as exc:
             timeout_exc = _unwrap_read_timeout_failure(exc)
             if timeout_exc is not None:
@@ -628,15 +631,17 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
                 return
             raise
-        rollout_sample.full_batch = ret
-        if isinstance(rollout_sample.full_batch, DeferredAgentLoopOutputs):
-            rollout_sample.full_batch.input_non_tensor_batch["uid"] = np.array(
-                [f"uid_{rollout_sample.sample_id}"] * len(rollout_sample.full_batch.raw_outputs), dtype=object
+        group_uid = f"uid_{rollout_sample.sample_id}"
+        if self.hpt_rollout_gate is not None:
+            self.hpt_rollout_gate.route_rollout_sample(
+                rollout_sample,
+                source_batch=source_batch,
+                generated_batch=ret,
+                group_uid=group_uid,
             )
         else:
-            rollout_sample.full_batch.non_tensor_batch["uid"] = np.array(
-                [f"uid_{rollout_sample.sample_id}"] * len(rollout_sample.full_batch), dtype=object
-            )
+            rollout_sample.full_batch = ret
+            assign_training_group_uid(rollout_sample.full_batch, group_uid)
         rollout_sample.rollout_status = await self.get_statistics()
 
         success = await self.message_queue_client.put_sample(
@@ -819,5 +824,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "static/max_concurrent_trajectories": self.max_concurrent_samples
             * int(self.config.actor_rollout_ref.rollout.n),
         }
+        if self.hpt_rollout_gate is not None:
+            stats.update(self.hpt_rollout_gate.statistics())
 
         return stats

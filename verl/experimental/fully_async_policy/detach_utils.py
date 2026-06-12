@@ -22,6 +22,7 @@ import uuid
 import numpy as np
 import torch
 import torch.nn.functional as F
+from omegaconf import OmegaConf
 
 from verl import DataProto
 from verl.experimental.agent_loop.agent_loop import (
@@ -48,6 +49,9 @@ class RolloutSample:
 
     # Processing metadata
     rollout_status: dict[str, Any]
+
+    # Optional HPT route metadata. This remains None for the regular fully async RL path.
+    hpt_route: Any = None
 
 
 @dataclass
@@ -365,12 +369,29 @@ def _pad_batch_to_required_multiple(batch: DataProto, multiple: int | None) -> D
     for key in ("response_mask", "rm_scores", "rollout_log_probs"):
         if key in padding.batch:
             padding.batch[key].zero_()
+    if "hpt_seq_weight" in padding.batch:
+        padding.batch["hpt_seq_weight"].zero_()
+    if "hpt_is_sft" in padding.batch:
+        padding.batch["hpt_is_sft"].fill_(False)
+    if "hpt_length_divisor" in padding.batch:
+        padding.batch["hpt_length_divisor"].fill_(1.0)
 
     return DataProto.concat([batch, padding])
 
 
+def _is_hpt_assembly_enabled(config) -> bool:
+    if config is None:
+        return False
+    return bool(OmegaConf.select(config, "async_hpt.enabled", default=False))
+
+
 def assemble_batch_from_rollout_samples(
-    rollout_samples: list[RolloutSample], tokenizer, config, balance_batch=None, processor=None
+    rollout_samples: list[RolloutSample],
+    tokenizer,
+    config,
+    balance_batch=None,
+    processor=None,
+    current_param_version: int | None = None,
 ) -> DataProto:
     """
     Assemble gen_batch_output from RolloutSample objects
@@ -399,16 +420,40 @@ def assemble_batch_from_rollout_samples(
     rollout_status = rollout_samples[0].rollout_status
     # Add a prefix to all rollout_status keys
     rollout_status = {f"fully_async/{key}": value for key, value in rollout_status.items()}
+    hpt_assembler = None
+    hpt_staleness_metrics = {}
+    if _is_hpt_assembly_enabled(config):
+        from verl.experimental.fully_async_policy.hpt_assembler import HptBatchAssembler
+        from verl.experimental.fully_async_policy.hpt_training import filter_hpt_stale_rollout_samples
+
+        rollout_samples, hpt_staleness_metrics = filter_hpt_stale_rollout_samples(
+            rollout_samples,
+            config=config,
+            current_param_version=current_param_version,
+        )
+        if not rollout_samples:
+            raise ValueError("HPT staleness filtering dropped every collected rollout sample.")
+        hpt_assembler = HptBatchAssembler(config=config, tokenizer=tokenizer, processor=processor)
 
     for rs in rollout_samples:
-        batch = _materialize_deferred_rollout_sample(rs, tokenizer=tokenizer, config=config, processor=processor)
+        if hpt_assembler is None:
+            batch = _materialize_deferred_rollout_sample(rs, tokenizer=tokenizer, config=config, processor=processor)
+        else:
+            batch = hpt_assembler.materialize_rollout_sample(rs)
         batch = addition_process(batch)
+        if hpt_assembler is not None:
+            batch = hpt_assembler.normalize_hpt_training_batch(batch, rs.hpt_route)
         _validate_rollout_sample_batch(batch, sample_id=rs.sample_id)
         rollout_samples_batch.append(batch)
 
+    if hpt_assembler is not None:
+        hpt_assembler.normalize_mixed_schema(rollout_samples_batch)
     _validate_rollout_samples_for_concat(rollout_samples_batch, rollout_samples)
     _align_rollout_sample_widths(rollout_samples_batch, tokenizer)
     final_batch = DataProto.concat(rollout_samples_batch)
+    if hpt_assembler is not None:
+        final_batch = hpt_assembler.finalize_loss_denominator(final_batch)
+        final_batch.meta_info.update(hpt_staleness_metrics)
     final_batch = _pad_batch_to_required_multiple(final_batch, _infer_required_multiple_from_balance_fn(balance_batch))
     payload_summary = _summarize_training_payload(final_batch)
     print(f"[BatchUtils] Training payload summary {payload_summary}")

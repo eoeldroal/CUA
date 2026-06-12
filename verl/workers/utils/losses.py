@@ -17,13 +17,113 @@ import torch
 from tensordict import TensorDict
 
 from verl.trainer.diffusion.diffusion_algos import kl_penalty_image
-from verl.trainer.ppo.core_algos import agg_loss, compute_value_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.core_algos import (
+    agg_loss,
+    compute_policy_loss_vanilla_token_losses,
+    compute_value_loss,
+    get_policy_loss_fn,
+    kl_penalty,
+)
 from verl.utils import tensordict_utils as tu
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.metric import AggregationType, Metric
 from verl.utils.torch_functional import masked_mean, masked_sum
 from verl.workers.config import ActorConfig, CriticConfig
 from verl.workers.utils.padding import no_padding_2_padding
+
+
+_HPT_LOSS_FIELDS = ("hpt_is_sft", "hpt_seq_weight", "hpt_length_divisor", "hpt_loss_denominator")
+
+
+def _has_hpt_loss_fields(data) -> bool:
+    present = [field in data for field in _HPT_LOSS_FIELDS]
+    if any(present) and not all(present):
+        missing = [field for field, exists in zip(_HPT_LOSS_FIELDS, present, strict=True) if not exists]
+        raise ValueError(f"HPT policy loss batch is missing fields: {missing}.")
+    return all(present)
+
+
+def _as_float(value) -> float:
+    if isinstance(value, torch.Tensor):
+        if value.numel() != 1:
+            raise ValueError(f"Expected scalar tensor, got shape {tuple(value.shape)}.")
+        return float(value.item())
+    return float(value)
+
+
+def _compute_hpt_prompt_equal_policy_loss(
+    *,
+    log_prob: torch.Tensor,
+    old_log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    rollout_is_weights: torch.Tensor | None,
+    hpt_is_sft: torch.Tensor,
+    hpt_seq_weight: torch.Tensor,
+    hpt_length_divisor: torch.Tensor,
+    hpt_loss_denominator: torch.Tensor,
+    config: ActorConfig,
+) -> tuple[torch.Tensor, dict[str, Metric]]:
+    if config.policy_loss.get("loss_mode", "vanilla") != "vanilla":
+        raise ValueError("HPT policy loss currently supports only vanilla as the base policy loss mode.")
+
+    batch_size = response_mask.shape[0]
+    for name, tensor in {
+        "hpt_is_sft": hpt_is_sft,
+        "hpt_seq_weight": hpt_seq_weight,
+        "hpt_length_divisor": hpt_length_divisor,
+        "hpt_loss_denominator": hpt_loss_denominator,
+    }.items():
+        if tuple(tensor.shape) != (batch_size,):
+            raise ValueError(f"HPT field {name!r} must have shape ({batch_size},), got {tuple(tensor.shape)}.")
+
+    hpt_is_sft = hpt_is_sft.to(device=log_prob.device, dtype=torch.bool)
+    hpt_seq_weight = hpt_seq_weight.to(device=log_prob.device, dtype=log_prob.dtype)
+    hpt_length_divisor = hpt_length_divisor.to(device=log_prob.device, dtype=log_prob.dtype)
+    hpt_loss_denominator = hpt_loss_denominator.to(device=log_prob.device, dtype=log_prob.dtype)
+
+    if (hpt_length_divisor <= 0).any():
+        raise ValueError("HPT length divisors must be positive.")
+    if (hpt_loss_denominator <= 0).any():
+        raise ValueError("HPT loss denominators must be positive.")
+
+    denominator = hpt_loss_denominator.max()
+    if not torch.allclose(hpt_loss_denominator, torch.full_like(hpt_loss_denominator, denominator)):
+        raise ValueError("HPT loss denominator must be identical across rows in an actor microbatch.")
+
+    sft_mask = hpt_is_sft.unsqueeze(-1)
+    effective_old_log_prob = torch.where(sft_mask, log_prob.detach(), old_log_prob)
+
+    if rollout_is_weights is not None:
+        rollout_is_weights = torch.where(
+            sft_mask,
+            torch.ones_like(rollout_is_weights),
+            rollout_is_weights,
+        )
+
+    token_losses, pg_metrics = compute_policy_loss_vanilla_token_losses(
+        old_log_prob=effective_old_log_prob,
+        log_prob=log_prob,
+        advantages=advantages,
+        response_mask=response_mask,
+        config=config,
+        rollout_is_weights=rollout_is_weights,
+    )
+    response_mask_float = response_mask.to(dtype=token_losses.dtype)
+    seq_losses = (token_losses * response_mask_float).sum(dim=-1) / hpt_length_divisor
+    dp_size = _as_float(config.global_batch_info.get("dp_size", 1))
+    pg_loss = (hpt_seq_weight * seq_losses).sum() / denominator * dp_size
+
+    metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
+    metrics["hpt/b_eff"] = Metric(value=denominator.detach(), aggregation=AggregationType.MEAN)
+
+    sft_response_mask = sft_mask & response_mask
+    if sft_response_mask.any():
+        sft_nll = masked_sum(-log_prob, sft_response_mask) / sft_response_mask.sum().clamp_min(1)
+    else:
+        sft_nll = torch.zeros((), device=log_prob.device, dtype=log_prob.dtype)
+    metrics["hpt/sft_nll"] = Metric(value=sft_nll.detach(), aggregation=AggregationType.MEAN)
+    return pg_loss, metrics
 
 
 def sft_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None):
@@ -83,8 +183,12 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
     metrics = {}
 
+    hpt_policy_loss = _has_hpt_loss_fields(data)
+
     # select fields and convert to padded tensor
     fields = ["response_mask", "old_log_probs", "advantages"]
+    if hpt_policy_loss:
+        fields.extend(_HPT_LOSS_FIELDS)
     if "rollout_is_weights" in data:
         fields.append("rollout_is_weights")
     if "ref_log_prob" in data:
@@ -101,20 +205,34 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
 
     loss_mode = config.policy_loss.get("loss_mode", "vanilla")
 
-    policy_loss_fn = get_policy_loss_fn(loss_mode)
-    pg_loss, pg_metrics = policy_loss_fn(
-        old_log_prob=old_log_prob,
-        log_prob=log_prob,
-        advantages=advantages,
-        response_mask=response_mask,
-        loss_agg_mode=loss_agg_mode,
-        config=config,
-        rollout_is_weights=rollout_is_weights,
-    )
+    if hpt_policy_loss:
+        pg_loss, pg_metrics = _compute_hpt_prompt_equal_policy_loss(
+            log_prob=log_prob,
+            old_log_prob=old_log_prob,
+            advantages=advantages,
+            response_mask=response_mask,
+            rollout_is_weights=rollout_is_weights,
+            hpt_is_sft=data["hpt_is_sft"],
+            hpt_seq_weight=data["hpt_seq_weight"],
+            hpt_length_divisor=data["hpt_length_divisor"],
+            hpt_loss_denominator=data["hpt_loss_denominator"],
+            config=config,
+        )
+    else:
+        policy_loss_fn = get_policy_loss_fn(loss_mode)
+        pg_loss, pg_metrics = policy_loss_fn(
+            old_log_prob=old_log_prob,
+            log_prob=log_prob,
+            advantages=advantages,
+            response_mask=response_mask,
+            loss_agg_mode=loss_agg_mode,
+            config=config,
+            rollout_is_weights=rollout_is_weights,
+        )
 
-    # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
-    # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower
-    pg_metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
+        # AggregationType.MEAN for pg metrics: assumes policy_loss_fn normalizes by local_bsz/local_tokens
+        # Ex: in compute_policy_loss_vanilla, pg_metrics are pg_clipfrac, ppo_kl, pg_clipfrac_lower
+        pg_metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
 
     metrics.update(pg_metrics)
     metrics["actor/pg_loss"] = Metric(value=pg_loss, aggregation=metric_aggregation)

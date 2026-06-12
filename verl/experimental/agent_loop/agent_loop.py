@@ -1396,6 +1396,7 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
             input_ids=input_ids,
             position_ids=position_ids,
             kwargs=kwargs,
+            validate=validate,
         )
         await self._compute_teacher_logprobs(
             output,
@@ -1511,7 +1512,17 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
         position_ids = torch.cat((text_position_ids, vision_position_ids), dim=1)  # (1, 4, seq_length)
         return position_ids
 
-    async def _compute_score(self, output, prompts, responses, attention_mask, input_ids, position_ids, kwargs):
+    async def _compute_score(
+        self,
+        output,
+        prompts,
+        responses,
+        attention_mask,
+        input_ids,
+        position_ids,
+        kwargs,
+        validate: bool = False,
+    ):
         """Compute reward score for single sample."""
         enable_async_reward = self.reward_loop_worker_handles is not None
 
@@ -1537,6 +1548,7 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
                 data = DataProto(
                     batch=batch,
                     non_tensor_batch=non_tensor_batch,
+                    meta_info={"validate": bool(validate)},
                 )
                 selected_reward_loop_worker_handle = random.choice(self.reward_loop_worker_handles)
                 result = await selected_reward_loop_worker_handle.compute_score.remote(data)

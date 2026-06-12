@@ -31,6 +31,7 @@ from verl.experimental.fully_async_policy.detach_utils import (
     ValidateMetrics,
     assemble_batch_from_rollout_samples,
 )
+from verl.experimental.fully_async_policy.hpt_training import collect_hpt_batch_monitoring_metrics
 from verl.experimental.fully_async_policy.message_queue import MessageQueueClient
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
@@ -281,11 +282,21 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         # Assemble batch - now working directly with RolloutSample objects
         if self.config.trainer.balance_batch:
             batch = assemble_batch_from_rollout_samples(
-                queue_samples, self.tokenizer, self.config, self._balance_batch, processor=self.processor
+                queue_samples,
+                self.tokenizer,
+                self.config,
+                self._balance_batch,
+                processor=self.processor,
+                current_param_version=getattr(self, "current_param_version", None),
             )
         else:
             batch = assemble_batch_from_rollout_samples(
-                queue_samples, self.tokenizer, self.config, None, processor=self.processor
+                queue_samples,
+                self.tokenizer,
+                self.config,
+                None,
+                processor=self.processor,
+                current_param_version=getattr(self, "current_param_version", None),
             )
 
         batch.meta_info["fully_async/total_wait_time"] = total_wait_time
@@ -813,6 +824,7 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
         """
         Collect metrics from samples
         """
+        metrics.update(collect_hpt_batch_monitoring_metrics(batch))
         if hasattr(batch, "meta_info") and batch.meta_info:
             trajectory_param_versions = batch.meta_info["trajectory_param_versions"]
             stale_traj_count = sum(1 for v in trajectory_param_versions if self.current_param_version - v >= 1)
@@ -826,3 +838,5 @@ class FullyAsyncTrainer(SeparateRayPPOTrainer):
             for key, value in batch.meta_info.items():
                 if key.startswith("fully_async") or key.startswith("timing_s"):
                     metrics[key] = value
+            if "hpt/rl_stale_dropped" in batch.meta_info:
+                metrics["hpt/rl_stale_dropped"] = float(batch.meta_info["hpt/rl_stale_dropped"])

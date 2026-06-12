@@ -27,6 +27,7 @@ from verl.experimental.fully_async_policy.fully_async_rollouter import (
     resolve_max_concurrent_rollout_samples_per_gpu,
 )
 from verl.experimental.fully_async_policy.fully_async_trainer import FullyAsyncTrainer
+from verl.experimental.fully_async_policy.hpt_config import validate_async_hpt_config
 from verl.experimental.fully_async_policy.message_queue import MessageQueue, MessageQueueClient
 from verl.experimental.separation.utils import create_resource_pool_manager, create_role_worker_mapping
 from verl.trainer.ppo.utils import Role
@@ -204,6 +205,7 @@ def main(config):
         raise RuntimeError("must set async_training config")
 
     assert config.async_training.use_trainer_do_validate is False, "use_trainer_do_validate is not ready to use."
+    validate_async_hpt_config(config)
 
     from time import time
 

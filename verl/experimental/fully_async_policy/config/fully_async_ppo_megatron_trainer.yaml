@@ -25,6 +25,42 @@ async_training:
   # whether to use trainer do_validate
   use_trainer_do_validate: False
 
+# Async HPT feature flag. Disabled by default so the fully async RL path stays unchanged.
+async_hpt:
+
+  # Whether to enable Hybrid Post-Training routing and loss wrapping.
+  enabled: False
+
+  # Gate threshold. SFT routing is selected when prompt success probability is <= gamma.
+  gamma: 0.0
+
+  # SFT branch weight. In v1 this is treated as the SFT advantage constant.
+  beta: 1.0
+
+  # RL branch weight.
+  alpha: 1.0
+
+  # HPT-specific aggregation mode. Do not put prompt_equal in actor.loss_agg_mode.
+  loss_aggregation: prompt_equal
+
+  # RL branch old-logprob source. SFT rows use current logprob detach instead.
+  rl_old_logprob_source: rollout
+
+  # Path to tau* parquet. Required when async_hpt.enabled is true.
+  tau_dataset_path: null
+
+  # Reward/score field used by the HPT gate.
+  success_score_key: web_osgym_env_reward_score
+
+  # Score threshold for counting a rollout as successful.
+  success_threshold: 0.0
+
+  # Optional RL-only staleness cap. Null means no HPT-specific cap yet.
+  k_max: null
+
+  # Missing tau* falls back to the generated RL group with explicit logging/metrics.
+  fail_on_missing_tau: False
+
 # Rollout config
 rollout:
 
