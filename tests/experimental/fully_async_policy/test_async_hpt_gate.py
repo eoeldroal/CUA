@@ -105,13 +105,14 @@ def _rollout_sample(source_batch: DataProto, sample_id: str = "sample_0") -> Rol
     )
 
 
-def _fully_async_config(tau_dataset_path: str | None, *, enabled: bool = True):
+def _fully_async_config(tau_dataset_path: str | None, *, enabled: bool = True, tau_messages_key: str = "tau_messages"):
     return OmegaConf.create(
         {
             "async_hpt": {
                 "enabled": enabled,
                 "gamma": 0.0,
                 "tau_dataset_path": tau_dataset_path,
+                "tau_messages_key": tau_messages_key,
                 "success_score_key": "success",
             },
             "algorithm": {
@@ -142,12 +143,24 @@ def test_build_hpt_rollout_gate_loads_tau_store_from_fully_async_config(tmp_path
     tau_path = tmp_path / "tau.parquet"
     import pandas as pd
 
-    pd.DataFrame([{"prompt_uid": "p0", "messages": _messages("p0")}]).to_parquet(tau_path)
+    pd.DataFrame([{"prompt_uid": "p0", "tau_messages": _messages("p0")}]).to_parquet(tau_path)
 
     gate = build_hpt_rollout_gate(_fully_async_config(str(tau_path)))
 
     assert isinstance(gate, HptRolloutGate)
     assert gate.rollout_n == 4
+    assert gate.tau_store["p0"].messages == _messages("p0")
+
+
+def test_build_hpt_rollout_gate_can_load_legacy_messages_column_when_explicit(tmp_path):
+    tau_path = tmp_path / "legacy_tau.parquet"
+    import pandas as pd
+
+    pd.DataFrame([{"prompt_uid": "p0", "messages": _messages("p0")}]).to_parquet(tau_path)
+
+    gate = build_hpt_rollout_gate(_fully_async_config(str(tau_path), tau_messages_key="messages"))
+
+    assert isinstance(gate, HptRolloutGate)
     assert gate.tau_store["p0"].messages == _messages("p0")
 
 

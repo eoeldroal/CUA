@@ -13,14 +13,16 @@ import pandas as pd
 DEFAULT_TASK_FILE = "/home/sogang_nlpy/goonco/surfgym/tasks/tasks_subset.json"
 DEFAULT_SKD_SAVE_DIR = "/home/sogang_nlpy/verl/data/webgym_skd"
 DEFAULT_RL_SAVE_DIR = "/home/sogang_nlpy/verl/data/webgym_rl"
+DEFAULT_HPT_SAVE_DIR = "/home/sogang_nlpy/verl/data/webgym_hpt"
 DEFAULT_TRAIN_REPEATS_PER_TASK = 1
 DEFAULT_VAL_REPEATS_PER_TASK = 1
 DEFAULT_INCLUDE_LOCALHOST = True
 
 SKD_TARGET = "skd"
 RL_TARGET = "rl"
+HPT_TARGET = "hpt"
 BOTH_TARGET = "both"
-DATASET_TARGETS = (SKD_TARGET, RL_TARGET, BOTH_TARGET)
+DATASET_TARGETS = (SKD_TARGET, RL_TARGET, HPT_TARGET, BOTH_TARGET)
 
 SKD_AGENT_NAME = "web_skd_agent"
 RL_AGENT_NAME = "web_tool_agent"
@@ -28,7 +30,13 @@ RL_AGENT_NAME = "web_tool_agent"
 
 def load_tasks(task_file: str | Path) -> list[dict[str, Any]]:
     path = Path(task_file).expanduser()
-    data = json.loads(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        data: Any = []
+    elif path.suffix.lower() in {".jsonl", ".ndjson"}:
+        data = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        data = json.loads(text)
     if isinstance(data, dict):
         data = data.get("tasks", [])
     if not isinstance(data, list):
@@ -77,7 +85,14 @@ def _normalized_website(website: Any) -> list[dict[str, Any]]:
     raise ValueError(f"Unsupported website payload: {website!r}")
 
 
-def _row(*, split: str, index: int, task: dict[str, Any], agent_name: str) -> dict[str, Any]:
+def _row(
+    *,
+    split: str,
+    index: int,
+    task: dict[str, Any],
+    agent_name: str,
+    include_hpt_fields: bool = False,
+) -> dict[str, Any]:
     task_id = str(task["task_id"])
     instruction = str(task.get("instruction") or task.get("task_name") or "")
     if not instruction:
@@ -102,6 +117,9 @@ def _row(*, split: str, index: int, task: dict[str, Any], agent_name: str) -> di
     if judge_standard is not None:
         row["judge_standard"] = deepcopy(judge_standard)
         row["extra_info"]["judge_standard"] = deepcopy(judge_standard)
+    if include_hpt_fields:
+        row["prompt_uid"] = f"webgym:{split}:{task_id}:{index}"
+        row["tau_messages"] = deepcopy(task.get("tau_messages"))
     return row
 
 
@@ -111,11 +129,18 @@ def build_rows(
     tasks: list[dict[str, Any]],
     num_samples: int,
     agent_name: str,
+    include_hpt_fields: bool = False,
 ) -> list[dict[str, Any]]:
     if num_samples < 1:
         raise ValueError("num_samples must be at least 1")
     return [
-        _row(split=split, index=index, task=tasks[index % len(tasks)], agent_name=agent_name)
+        _row(
+            split=split,
+            index=index,
+            task=tasks[index % len(tasks)],
+            agent_name=agent_name,
+            include_hpt_fields=include_hpt_fields,
+        )
         for index in range(num_samples)
     ]
 
@@ -138,9 +163,16 @@ def _write_split(
     tasks: list[dict[str, Any]],
     num_samples: int,
     agent_name: str,
+    include_hpt_fields: bool = False,
 ) -> Path:
     output_path = output_dir / f"{split}.parquet"
-    rows = build_rows(split=split, tasks=tasks, num_samples=num_samples, agent_name=agent_name)
+    rows = build_rows(
+        split=split,
+        tasks=tasks,
+        num_samples=num_samples,
+        agent_name=agent_name,
+        include_hpt_fields=include_hpt_fields,
+    )
     pd.DataFrame(rows).to_parquet(output_path, index=False)
     return output_path
 
@@ -152,6 +184,7 @@ def _write_dataset_variant(
     num_train_samples: int,
     num_val_samples: int,
     agent_name: str,
+    include_hpt_fields: bool = False,
 ) -> Path:
     resolved_dir = Path(output_dir).expanduser()
     resolved_dir.mkdir(parents=True, exist_ok=True)
@@ -161,6 +194,7 @@ def _write_dataset_variant(
         tasks=tasks,
         num_samples=num_train_samples,
         agent_name=agent_name,
+        include_hpt_fields=include_hpt_fields,
     )
     _write_split(
         output_dir=resolved_dir,
@@ -168,6 +202,7 @@ def _write_dataset_variant(
         tasks=tasks,
         num_samples=num_val_samples,
         agent_name=agent_name,
+        include_hpt_fields=include_hpt_fields,
     )
     return resolved_dir
 
@@ -179,6 +214,7 @@ def write_standard_webgym_datasets(
     async_rl_save_dir: str | Path,
     num_train_samples: int | None,
     num_val_samples: int | None,
+    hpt_save_dir: str | Path = DEFAULT_HPT_SAVE_DIR,
     include_localhost: bool = DEFAULT_INCLUDE_LOCALHOST,
     target: str = BOTH_TARGET,
     task_ids: list[str] | None = None,
@@ -219,6 +255,15 @@ def write_standard_webgym_datasets(
             num_val_samples=resolved_num_val_samples,
             agent_name=RL_AGENT_NAME,
         )
+    if target == HPT_TARGET:
+        outputs[HPT_TARGET] = _write_dataset_variant(
+            output_dir=hpt_save_dir,
+            tasks=tasks,
+            num_train_samples=resolved_num_train_samples,
+            num_val_samples=resolved_num_val_samples,
+            agent_name=RL_AGENT_NAME,
+            include_hpt_fields=True,
+        )
     return outputs
 
 
@@ -227,6 +272,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--task-file", default=DEFAULT_TASK_FILE)
     parser.add_argument("--skd-save-dir", default=DEFAULT_SKD_SAVE_DIR)
     parser.add_argument("--rl-save-dir", default=DEFAULT_RL_SAVE_DIR)
+    parser.add_argument("--hpt-save-dir", default=DEFAULT_HPT_SAVE_DIR)
     parser.add_argument("--target", choices=DATASET_TARGETS, default=BOTH_TARGET)
     parser.add_argument(
         "--num-train-samples",
@@ -268,6 +314,7 @@ def main() -> None:
         task_file=args.task_file,
         skd_save_dir=args.skd_save_dir,
         async_rl_save_dir=args.rl_save_dir,
+        hpt_save_dir=args.hpt_save_dir,
         num_train_samples=args.num_train_samples,
         num_val_samples=args.num_val_samples,
         include_localhost=args.include_localhost,

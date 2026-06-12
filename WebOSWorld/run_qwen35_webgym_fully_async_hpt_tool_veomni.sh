@@ -16,11 +16,9 @@ cd "${VERL_ROOT}"
 
 RUN_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 ROLLOUT_DATA_DIR="${ROLLOUT_DATA_DIR:-${VERL_ROOT}/logs/rollout_data/qwen35_webgym_fully_async_hpt_tool_veomni_${RUN_TIMESTAMP}}"
-WEBGYM_ASYNC_RL_DATASET_DIR="${WEBGYM_ASYNC_RL_DATASET_DIR:-${VERL_ROOT}/data/webgym_rl}"
-# HPT-only input: parquet rows for tau* supervised trajectories. The regular RL
-# launcher has only RL prompts; this file is consulted only when HptRolloutGate
-# routes a prompt to the SFT branch.
-WEBGYM_TAU_DATASET_PATH="${WEBGYM_TAU_DATASET_PATH:-${VERL_ROOT}/data/webgym_hpt_tau/train.parquet}"
+# HPT input is one prompt-level parquet dataset. Each row is still an RL prompt
+# row, but may also carry optional tau_messages for SFT fallback routing.
+WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt}"
 WEBGYM_TOOL_CONFIG_PATH="${WEBGYM_TOOL_CONFIG_PATH:-${VERL_ROOT}/WebOSWorld/config/tool_config/webgym_rl_tool_config.yaml}"
 WEBGYM_SYSTEM_PROMPT_PATH="${WEBGYM_SYSTEM_PROMPT_PATH:-${VERL_ROOT}/WebOSWorld/webgym_rl/system_prompt_webgym_rl_action_named.txt}"
 WEBGYM_INITIAL_MODEL_PATH="${WEBGYM_INITIAL_MODEL_PATH:-Qwen/Qwen3.5-9B}"
@@ -59,7 +57,9 @@ HPT_ROLLOUT_CORRECTION_ARGS=(
 
 HPT_CONFIG_ARGS=(
     # Keep the launcher focused: all base HPT defaults live in async_hpt config.
-    # This script only turns HPT on and points it at the tau* parquet.
+    # This script turns HPT on and points the tau* lookup at the same prompt-level
+    # train parquet used by the RL dataloader. tau_messages may be null per row;
+    # missing coverage is logged and falls back to the generated RL group.
     #
     # Expected config defaults include:
     #   gamma=0.0, beta=1.0, alpha=1.0
@@ -69,7 +69,8 @@ HPT_CONFIG_ARGS=(
     #   success_threshold=0.0
     #   fail_on_missing_tau=false
     async_hpt.enabled=True
-    "async_hpt.tau_dataset_path=${WEBGYM_TAU_DATASET_PATH}"
+    "async_hpt.tau_dataset_path=${WEBGYM_HPT_DATASET_DIR}/train.parquet"
+    async_hpt.tau_messages_key=tau_messages
 )
 
 HPT_INHERITED_SAMPLE_SHAPE_ARGS=(
@@ -157,8 +158,8 @@ WEB_OSGYM_UNIT_TRACE=1 \
 WEB_OSGYM_TOOL_TRACE_DIR="${ROLLOUT_DATA_DIR}" \
 python -m verl.experimental.fully_async_policy.fully_async_main \
     model_engine=veomni \
-    "data.train_files=['${WEBGYM_ASYNC_RL_DATASET_DIR}/train.parquet']" \
-    "data.val_files=['${WEBGYM_ASYNC_RL_DATASET_DIR}/val.parquet']" \
+    "data.train_files=['${WEBGYM_HPT_DATASET_DIR}/train.parquet']" \
+    "data.val_files=['${WEBGYM_HPT_DATASET_DIR}/val.parquet']" \
     data.prompt_key=prompt \
     data.truncation=error \
     data.max_prompt_length=3072 \

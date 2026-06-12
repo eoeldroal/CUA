@@ -697,6 +697,16 @@ HPT runtime behavior:
   missing tau coverage is visible but does not abort by default
 ```
 
+구현 완료 사항:
+
+- `AsyncHptConfig`에 `tau_messages_key`를 추가했고 기본값은 `tau_messages`입니다.
+- `HptTauStore.from_parquet(path, messages_key=...)`가 unified prompt-level parquet의 `tau_messages` column을 읽습니다. legacy `messages` column은 `messages_key="messages"`로 명시했을 때만 허용합니다.
+- `tau_messages`가 null/None/empty list이면 store에 등록하지 않습니다. 같은 `prompt_uid`가 여러 row에 나오면 tau coverage 여부와 관계없이 ambiguous row로 보고 fail closed합니다.
+- `build_hpt_rollout_gate()`는 `async_hpt.tau_messages_key`를 store loader에 전달합니다.
+- HPT launcher는 `WEBGYM_HPT_DATASET_DIR`의 `train.parquet`/`val.parquet`을 RL dataloader 입력으로 쓰고, 같은 `train.parquet`을 `async_hpt.tau_dataset_path`로 사용합니다.
+- WebGym dataset builder에 `target="hpt"`와 `hpt_save_dir`를 추가했습니다. HPT output row는 기존 RL prompt row에 `prompt_uid`와 optional `tau_messages`를 더한 prompt-level parquet입니다.
+- 테스트는 `HptTauStore`, `build_hpt_rollout_gate`, `RLHFDataset -> collate_fn -> DataProto`, WebGym HPT dataset builder 경로를 포함합니다.
+
 **9단계: monitoring 추가**
 
 기존 metrics 흐름에 아래만 추가합니다. 단, 역할을 겹치게 만들지 않습니다. trainer-side monitoring은 assembled HPT `DataProto`의 route composition만 계산하고, actor loss 품질 지표는 loss 경로가 이미 내보내는 값을 사용합니다.
@@ -734,8 +744,8 @@ SFT NLL은 actor loss 값 자체가 아니라 별도로 읽어야 합니다. HPT
 10. 완료: HPT actor-loss wrapper 구현
 11. 완료: HPT-aware rollout correction/rejection 분기 추가
 12. 완료: branch-aware rollout logprob anchor와 staleness 처리 추가
-13. 완료: 최소 HPT monitoring 추가
-14. 다음: unified prompt-level HPT parquet 지원
+13. 완료: unified prompt-level HPT parquet 지원
+14. 완료: 최소 HPT monitoring 추가
 15. 다음: 장기 RL run 안정성 검증
 
 이 순서가 좋은 이유는 앞 단계가 뒤 단계의 입력 계약을 고정하기 때문입니다. 특히 `τ*` materialized row와 mixed batch schema가 먼저 안정되어야 loss를 제대로 만들 수 있습니다.

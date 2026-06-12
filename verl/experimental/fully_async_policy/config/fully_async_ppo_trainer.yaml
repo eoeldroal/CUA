@@ -48,6 +48,7 @@ async_hpt:
 
   # Path to tau* parquet. Required when async_hpt.enabled is true.
   tau_dataset_path: null
+  tau_messages_key: tau_messages
 
   # Reward/score field used by the HPT gate.
   success_score_key: web_osgym_env_reward_score

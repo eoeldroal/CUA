@@ -95,6 +95,63 @@ def test_write_standard_webgym_datasets_supports_single_target(tmp_path: Path):
     assert set(pd.read_parquet(tmp_path / "rl_only" / "train.parquet")["agent_name"]) == {"web_tool_agent"}
 
 
+def test_write_standard_webgym_datasets_creates_unified_hpt_prompt_parquet(tmp_path: Path):
+    task_file = tmp_path / "tasks_with_tau.json"
+    tasks = [_make_task(0), _make_task(1)]
+    tasks[0]["tau_messages"] = [
+        {"role": "system", "content": "S"},
+        {"role": "user", "content": "Q"},
+        {"role": "assistant", "content": "A"},
+    ]
+    task_file.write_text(json.dumps(tasks, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    outputs = write_standard_webgym_datasets(
+        task_file=task_file,
+        skd_save_dir=tmp_path / "webgym_skd",
+        async_rl_save_dir=tmp_path / "webgym_rl",
+        hpt_save_dir=tmp_path / "webgym_hpt",
+        num_train_samples=2,
+        num_val_samples=2,
+        target="hpt",
+    )
+
+    assert set(outputs) == {"hpt"}
+    train_df = pd.read_parquet(outputs["hpt"] / "train.parquet")
+    val_df = pd.read_parquet(outputs["hpt"] / "val.parquet")
+
+    assert list(train_df["prompt_uid"]) == ["webgym:train:task_0:0", "webgym:train:task_1:1"]
+    assert list(val_df["prompt_uid"]) == ["webgym:val:task_0:0", "webgym:val:task_1:1"]
+    assert "tau_messages" in train_df.columns
+    assert train_df.iloc[0]["tau_messages"].tolist() == tasks[0]["tau_messages"]
+    assert train_df.iloc[1]["tau_messages"] is None
+    assert set(train_df["agent_name"]) == {"web_tool_agent"}
+
+
+def test_write_standard_webgym_datasets_accepts_jsonl_task_file(tmp_path: Path):
+    task_file = tmp_path / "tasks_spreadsheet.jsonl"
+    tasks = [_make_task(i) for i in range(2)]
+    task_file.write_text(
+        "\n".join(json.dumps(task, ensure_ascii=False) for task in tasks) + "\n",
+        encoding="utf-8",
+    )
+
+    outputs = write_standard_webgym_datasets(
+        task_file=task_file,
+        skd_save_dir=tmp_path / "webgym_skd",
+        async_rl_save_dir=tmp_path / "webgym_rl",
+        num_train_samples=None,
+        num_val_samples=None,
+        target="rl",
+    )
+
+    train_df = pd.read_parquet(outputs["rl"] / "train.parquet")
+    val_df = pd.read_parquet(outputs["rl"] / "val.parquet")
+
+    assert len(train_df) == 2
+    assert len(val_df) == 2
+    assert [row["task_id"] for row in train_df["extra_info"]] == ["task_0", "task_1"]
+
+
 def test_write_standard_webgym_datasets_preserves_multi_website_structure(tmp_path: Path):
     task_file = tmp_path / "tasks_multi.json"
     tasks = [

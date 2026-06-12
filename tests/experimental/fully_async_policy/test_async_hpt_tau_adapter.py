@@ -4,6 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from omegaconf import OmegaConf
+from torch.utils.data import DataLoader
 
 from verl.experimental.fully_async_policy.hpt_payload import (
     HptSftPayload,
@@ -12,6 +14,7 @@ from verl.experimental.fully_async_policy.hpt_payload import (
 )
 from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
 from verl.protocol import DataProto
+from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 
 
 class _TinyChatTokenizer:
@@ -136,14 +139,110 @@ def test_tau_store_loads_parquet_and_rejects_duplicate_prompt_uid(tmp_path):
     ).to_parquet(parquet_path)
 
     with pytest.raises(ValueError, match="Duplicate tau\\* prompt_uid"):
-        HptTauStore.from_parquet(parquet_path)
+        HptTauStore.from_parquet(parquet_path, messages_key="messages")
+
+
+def test_tau_store_loads_unified_prompt_parquet_with_optional_tau_messages(tmp_path):
+    parquet_path = tmp_path / "webgym_hpt_train.parquet"
+    pd.DataFrame(
+        [
+            {
+                "prompt_uid": "p-covered",
+                "prompt": [{"role": "user", "content": "covered"}],
+                "tau_messages": _tau_messages(),
+                "data_source": "webgym_hpt",
+                "ability": "web_osgym",
+                "reward_model": {"style": "webgym_rl"},
+                "agent_name": "web_tool_agent",
+                "extra_info": {"index": 0},
+            },
+            {
+                "prompt_uid": "p-missing",
+                "prompt": [{"role": "user", "content": "missing"}],
+                "tau_messages": None,
+                "data_source": "webgym_hpt",
+                "ability": "web_osgym",
+                "reward_model": {"style": "webgym_rl"},
+                "agent_name": "web_tool_agent",
+                "extra_info": {"index": 1},
+            },
+            {
+                "prompt_uid": "p-empty",
+                "prompt": [{"role": "user", "content": "empty"}],
+                "tau_messages": [],
+                "data_source": "webgym_hpt",
+                "ability": "web_osgym",
+                "reward_model": {"style": "webgym_rl"},
+                "agent_name": "web_tool_agent",
+                "extra_info": {"index": 2},
+            },
+        ]
+    ).to_parquet(parquet_path)
+
+    store = HptTauStore.from_parquet(parquet_path, messages_key="tau_messages")
+
+    assert len(store) == 1
+    assert store["p-covered"].messages == _tau_messages()
+    assert store.get("p-missing") is None
+    assert store.get("p-empty") is None
+
+
+def test_tau_store_rejects_duplicate_prompt_uid_even_when_one_tau_is_null(tmp_path):
+    parquet_path = tmp_path / "ambiguous_hpt_train.parquet"
+    pd.DataFrame(
+        [
+            {"prompt_uid": "p0", "tau_messages": _tau_messages()},
+            {"prompt_uid": "p0", "tau_messages": None},
+        ]
+    ).to_parquet(parquet_path)
+
+    with pytest.raises(ValueError, match="Duplicate tau\\* prompt_uid"):
+        HptTauStore.from_parquet(parquet_path, messages_key="tau_messages")
+
+
+def test_unified_hpt_parquet_keeps_prompt_uid_through_rlhf_dataset_collate(tmp_path):
+    parquet_path = tmp_path / "train.parquet"
+    pd.DataFrame(
+        [
+            {
+                "prompt_uid": "p0",
+                "prompt": [{"role": "user", "content": "Q0"}],
+                "tau_messages": _tau_messages(),
+                "data_source": "webgym_hpt",
+                "ability": "web_osgym",
+                "reward_model": {"style": "webgym_rl"},
+                "agent_name": "web_tool_agent",
+                "extra_info": {"index": 0},
+            }
+        ]
+    ).to_parquet(parquet_path)
+    dataset = RLHFDataset(
+        data_files=str(parquet_path),
+        tokenizer=_TinyChatTokenizer(),
+        config=OmegaConf.create(
+            {
+                "prompt_key": "prompt",
+                "max_prompt_length": 128,
+                "filter_overlong_prompts": False,
+            }
+        ),
+    )
+
+    batch_dict = next(iter(DataLoader(dataset, batch_size=1, collate_fn=collate_fn)))
+    tensors = {key: value for key, value in batch_dict.items() if isinstance(value, torch.Tensor)}
+    non_tensors = {key: value for key, value in batch_dict.items() if not isinstance(value, torch.Tensor)}
+    data = DataProto.from_dict(tensors=tensors, non_tensors=non_tensors)
+
+    assert data.non_tensor_batch["prompt_uid"].tolist() == ["p0"]
+    assert data.non_tensor_batch["raw_prompt"][0] == [{"role": "user", "content": "Q0"}]
+    assert data.non_tensor_batch["tau_messages"][0] == _tau_messages()
 
 
 def test_tau_store_rejects_parquet_missing_required_columns(tmp_path):
     parquet_path = tmp_path / "tau_missing_messages.parquet"
     pd.DataFrame([{"prompt_uid": "p0"}]).to_parquet(parquet_path)
 
-    with pytest.raises(ValueError, match="missing required columns.*messages"):
+    with pytest.raises(ValueError, match="missing required columns.*tau_messages"):
         HptTauStore.from_parquet(parquet_path)
 
 

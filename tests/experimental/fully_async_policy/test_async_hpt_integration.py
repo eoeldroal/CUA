@@ -209,7 +209,7 @@ def _config(tau_dataset_path: str, *, gamma: float = 0.25, beta: float = 0.7, ro
 def _write_tau_dataset(tmp_path, prompt_uids: list[str]) -> str:
     tau_path = tmp_path / "tau.parquet"
     pd.DataFrame(
-        [{"prompt_uid": prompt_uid, "messages": _messages(prompt_uid)} for prompt_uid in prompt_uids]
+        [{"prompt_uid": prompt_uid, "tau_messages": _messages(prompt_uid)} for prompt_uid in prompt_uids]
     ).to_parquet(tau_path)
     return str(tau_path)
 

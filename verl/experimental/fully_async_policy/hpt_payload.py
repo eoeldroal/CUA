@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -67,25 +68,28 @@ class HptTauStore:
         self._payloads = dict(payloads)
 
     @classmethod
-    def from_parquet(cls, path: str | Path) -> HptTauStore:
+    def from_parquet(cls, path: str | Path, *, messages_key: str = "tau_messages") -> HptTauStore:
+        messages_key = messages_key.strip()
+        if not messages_key:
+            raise ValueError("tau* messages_key must not be empty")
         dataframe = pd.read_parquet(path)
-        required_columns = {"prompt_uid", "messages"}
+        required_columns = {"prompt_uid", messages_key}
         missing_columns = required_columns - set(dataframe.columns)
         if missing_columns:
             raise ValueError(f"tau* parquet is missing required columns: {sorted(missing_columns)}")
 
-        payloads: dict[str, HptSftPayload] = {}
-        duplicates: list[str] = []
-        for row in dataframe[["prompt_uid", "messages"]].to_dict(orient="records"):
-            payload = HptSftPayload.model_validate(row)
-            if payload.prompt_uid in payloads:
-                duplicates.append(payload.prompt_uid)
-                continue
-            payloads[payload.prompt_uid] = payload
-
-        if duplicates:
-            duplicate_list = ", ".join(sorted(set(duplicates)))
+        duplicate_mask = dataframe["prompt_uid"].duplicated(keep=False)
+        if duplicate_mask.any():
+            duplicate_list = ", ".join(sorted(str(value) for value in dataframe.loc[duplicate_mask, "prompt_uid"].unique()))
             raise ValueError(f"Duplicate tau* prompt_uid values found: {duplicate_list}")
+
+        payloads: dict[str, HptSftPayload] = {}
+        for row in dataframe[["prompt_uid", messages_key]].to_dict(orient="records"):
+            messages = row[messages_key]
+            if _is_missing_tau_messages(messages):
+                continue
+            payload = HptSftPayload.model_validate({"prompt_uid": row["prompt_uid"], "messages": messages})
+            payloads[payload.prompt_uid] = payload
 
         return cls(payloads)
 
@@ -100,6 +104,23 @@ class HptTauStore:
 
     def __len__(self) -> int:
         return len(self._payloads)
+
+
+def _is_missing_tau_messages(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    if isinstance(value, list | tuple) and len(value) == 0:
+        return True
+    if hasattr(value, "tolist") and not isinstance(value, dict | str | bytes):
+        listed = value.tolist()
+        if isinstance(listed, list) and len(listed) == 0:
+            return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
 
 
 class HptTauToAgentLoopOutputAdapter:

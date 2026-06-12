@@ -21,6 +21,7 @@ class AsyncHptConfig(BaseModel):
     loss_aggregation: Literal["prompt_equal"] = "prompt_equal"
     rl_old_logprob_source: Literal["rollout"] = "rollout"
     tau_dataset_path: str | None = None
+    tau_messages_key: str = "tau_messages"
     success_score_key: str = "web_osgym_env_reward_score"
     success_threshold: float = 0.0
     k_max: int | None = Field(default=None, ge=0)
@@ -40,6 +41,14 @@ class AsyncHptConfig(BaseModel):
         value = value.strip()
         if not value:
             raise ValueError("success_score_key must not be empty")
+        return value
+
+    @field_validator("tau_messages_key")
+    @classmethod
+    def _strip_tau_messages_key(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("tau_messages_key must not be empty")
         return value
 
 

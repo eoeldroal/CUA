@@ -45,7 +45,7 @@ def build_hpt_rollout_gate(config) -> HptRolloutGate | None:
     if not hpt_config.enabled:
         return None
 
-    tau_store = HptTauStore.from_parquet(hpt_config.tau_dataset_path)
+    tau_store = HptTauStore.from_parquet(hpt_config.tau_dataset_path, messages_key=hpt_config.tau_messages_key)
     rollout_n = int(config.actor_rollout_ref.rollout.n)
     return HptRolloutGate(config=hpt_config, tau_store=tau_store, rollout_n=rollout_n)
 

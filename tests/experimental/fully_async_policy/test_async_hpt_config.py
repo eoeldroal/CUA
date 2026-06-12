@@ -59,6 +59,7 @@ def test_validate_async_hpt_config_accepts_v1_contract():
     assert hpt_config.tau_dataset_path == "/tmp/tau.parquet"
     assert hpt_config.loss_aggregation == "prompt_equal"
     assert hpt_config.rl_old_logprob_source == "rollout"
+    assert hpt_config.tau_messages_key == "tau_messages"
     assert hpt_config.fail_on_missing_tau is False
 
 
