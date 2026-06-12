@@ -1,12 +1,20 @@
 **/*.pt
+**/*.pth
 **/checkpoints
 **/wget-log
 **/_build/
 **/*.ckpt
+**/*.safetensors
+**/*.index
 **/outputs
 **/*.tar.gz
 **/playground
 **/wandb
+**/node_modules
+**/.pnpm-store
+**/rollout_dump
+**/skd_logs
+**/async_skd_events.jsonl
 
 /pyrightconfig.json
 
@@ -134,12 +142,12 @@ docs/superpowers/
 models/
 flash_attn-*.whl
 flash_attn-2.8.1+cu12torch2.8cxx11abiFALSE-cp312-cp312-linux_x86_64.whl.1
-.gitignore
 flash_attn-2.8.1+cu12torch2.8cxx11abiFALSE-cp312-cp312-linux_x86_64.whl.2
 nohup.out
 nohup.out
 
 # local experiment artifacts
+.pnpm-store/
 .pytest_tmp/
 .tmp_evalkit_smoke/
 conda-packs/
@@ -147,4 +155,21 @@ data/
 miniconda3/
 runs/
 *.out
+*.log
+*.parquet
 Miniconda3-latest-Linux-x86_64.sh
+
+# WebOSWorld legacy/archived experiments excluded from the CUA snapshot.
+WebOSWorld/Deprecated/
+WebOSWorld/DeepEyes/
+WebOSWorld/search_r1_like/
+
+# Nested/local Surfgym runtime artifacts.
+surfgym/.git/
+surfgym/.venv/
+surfgym/logs/
+surfgym/**/node_modules/
+surfgym/**/dist/
+surfgym/**/out/
+surfgym/**/__snapshots__/
+surfgym/.env
