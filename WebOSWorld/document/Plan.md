@@ -1,0 +1,781 @@
+좋아. 구현 계획은 **기존 fully_async 구조를 유지하고 HPT만 얇게 끼우는 방향**이 맞습니다. 새 trainer/SFT engine을 만들지 않고, 현재 `RolloutSample -> MessageQueue -> assemble_batch -> actor update` 흐름을 그대로 씁니다.
+
+이 문서는 `WebOSWorld/reference/async_hpt_implementation_spec (1).md`의 알고리즘 명세를 반복하는 문서가 아니라, 현재 veRL 코드베이스에 맞춘 구현 계획과 실제 진행 상태를 추적하는 문서입니다. 알고리즘 배경과 수식은 reference spec과 HPT 논문을 우선 보고, 여기서는 코드 계약, 수정 위치, 단계별 구현 상태를 source of truth로 둡니다.
+
+**기본 원칙**
+
+HPT는 feature flag로 넣습니다. 예를 들면 `async_hpt.enabled=false`가 기본이고, 켜졌을 때만 fully async path가 바뀌게 합니다. 기존 RL run이 깨지면 안 됩니다.
+
+핵심 단위는 계속 `RolloutSample`입니다. active path에서는 `gen_batch_size=1`, `rollout.n=8`이라 `RolloutSample` 하나가 “한 prompt의 n개 rollout group”에 해당합니다. 이 단위를 유지하는 게 코드베이스 기조에 가장 잘 맞습니다.
+
+HPT는 기존 fully async pipeline의 queue 앞뒤에 얇은 역할을 하나씩 추가하는 형태로 둡니다.
+
+```text
+async_hpt.enabled=false:
+  Rollouter -> MessageQueue -> assemble_batch_from_rollout_samples -> Trainer / actor update
+
+async_hpt.enabled=true:
+  Rollouter -> HptRolloutGate -> MessageQueue -> HptBatchAssembler -> Trainer / actor update
+```
+
+`HptRolloutGate`는 queue put 전에 RL/SFT route를 확정합니다. `HptBatchAssembler`는 queue get 후 route가 확정된 `RolloutSample`들을 actor가 소비할 수 있는 mixed `DataProto` batch로 변환합니다. `MessageQueue`는 HPT를 알 필요가 없고, 계속 pickled `RolloutSample`만 보관하는 단순 FIFO로 유지합니다.
+
+**veRL 계약과 구현 철학**
+
+이 구현에서 가장 중요한 제약은 HPT 알고리즘 자체보다 veRL의 batch contract입니다. HPT가 들어가더라도 actor가 보는 최종 입력은 기존 PPO/GRPO와 같은 `DataProto`여야 합니다. 이 계약은 편의상 맞추는 권장 사항이 아니라, actor forward/loss/worker dispatch가 전제로 삼는 hard invariant입니다. HPT 경로는 이 invariant를 완화하지 않고, 위반 시 silent fallback이 아니라 fail closed해야 합니다.
+
+1. 시퀀스의 canonical 표현은 token id tensor입니다. `τ* = image + token fixed sequence`라는 개념은 맞지만, 구현상 이미지를 Python 객체로 token sequence 안에 끼워 넣지 않습니다. 최종적으로는 `prompt_ids`, `response_ids`, `response_mask`와 별도 `multi_modal_data`/`multi_modal_inputs`로 내려와야 합니다.
+2. 이미지/스크린샷은 processor가 만든 image placeholder token ids와 `multi_modal_inputs`가 서로 맞아야 합니다. 따라서 `τ*` materializer는 기존 rollout materializer와 같은 방식으로 multimodal row를 만들어야 합니다.
+3. `DataProto.batch`는 `TensorDict`이고 모든 tensor는 같은 batch dim을 가져야 합니다. `DataProto.non_tensor_batch`는 key마다 `np.ndarray`이고 길이가 batch size와 같아야 합니다.
+4. RL row와 SFT row를 `DataProto.concat()`하려면 tensor key와 non-tensor key가 사실상 같아야 합니다. SFT에 의미 없는 값은 dummy/default로 채워 schema를 통일합니다. 다만 `rm_scores`는 기존 GRPO advantage를 재사용하기 위한 pseudo reward field이므로 SFT에서 단순 0 dummy로 두지 않습니다.
+5. HPT custom aggregation은 DP/microbatch scaling을 기존 `agg_loss()`와 같은 원칙으로 맞춰야 합니다. local microbatch 평균이 아니라 actor update 전체의 `B_eff` 기준으로 scale해야 합니다.
+6. padding row는 HPT-aware여야 합니다. 기존 padding은 `response_mask`, `rm_scores`, `rollout_log_probs`만 0으로 만들 수 있으므로, HPT field의 weight/denominator 처리도 함께 0 또는 neutral 값으로 맞춰야 합니다.
+
+`DataProto` hard invariant는 구현 전반에서 명시적으로 검증합니다.
+
+```python
+DataProto invariant:
+  - batch is TensorDict or None
+  - every tensor in batch has identical dim0
+  - non_tensor_batch values are np.ndarray
+  - every non_tensor_batch value has len == batch_size
+  - tensor keys and non-tensor keys do not overlap before to_tensordict()
+  - rows remain aligned across batch and non_tensor_batch after repeat/select/concat
+  - RL/SFT mixed concat sees the same effective schema
+  - actor-loss routing fields live in batch tensors, not only in metadata
+  - every loss-visible tensor field is explicitly selected before to_padded_tensor()/loss dispatch
+  - multi_modal_inputs is per-row object metadata whose image payload matches placeholder token ids
+```
+
+따라서 HPT 구현은 `DataProto`를 "마지막에 대충 맞추는 포맷"으로 취급하면 안 됩니다. `τ*` materializer, schema normalizer, padding helper, loss field selection은 모두 이 invariant를 먼저 만족시키는 단계로 설계합니다. 특히 `hpt_is_sft`, `hpt_seq_weight`, `hpt_length_divisor`, `hpt_loss_denominator`처럼 actor loss에 직접 쓰이는 값은 `non_tensor_batch`나 `RolloutSample` metadata에만 있으면 안 되고, `DataProto.batch` tensor field로 존재해야 합니다. 또한 `ppo_loss()`가 `data.select(...).to_padded_tensor()`로 field를 좁히므로, 이런 HPT field는 `losses.py`의 select 목록에도 명시적으로 포함되어야 합니다.
+
+**1단계: HPT config 계약 추가**
+
+현재 상태: **HPT 1~7단계 골격 구현은 완료**입니다. `τ*` payload/store와 `AgentLoopOutput` adapter, rollouter-side `HptRolloutGate`, trainer-side `HptBatchAssembler`, GRPO advantage 재사용 검증, HPT actor loss wrapper, branch-aware old-logprob/correction/staleness 처리가 들어갔습니다. 남은 큰 축은 unified prompt-level HPT parquet 지원, monitoring 확장, 실제 장기 RL run 안정성 검증입니다.
+
+새 config block을 둡니다.
+
+```yaml
+async_hpt:
+  enabled: false
+  gamma: 0.0
+  beta: 1.0
+  alpha: 1.0
+  loss_aggregation: prompt_equal
+  rl_old_logprob_source: rollout
+  tau_dataset_path: null
+  success_score_key: web_osgym_env_reward_score
+  success_threshold: 0.0
+  k_max: null
+  fail_on_missing_tau: false
+```
+
+`loss_aggregation`은 HPT policy loss 전용 설정입니다. 기존 `actor_rollout_ref.actor.loss_agg_mode`에 `prompt_equal`을 추가하지 않습니다. 그 필드는 veRL의 generic actor/critic/entropy/KL aggregation 계약이고, 현재 `agg_loss()`는 `loss_mat`과 `loss_mask`만으로 token/sequence 평균을 계산합니다. HPT의 prompt-equal 집계는 `hpt_seq_weight`, `hpt_length_divisor`, `hpt_loss_denominator`, RL group size, SFT singleton 여부가 필요하므로 generic `loss_agg_mode`의 한 선택지로 자연스럽게 들어가지 않습니다.
+
+따라서 HPT enabled일 때는 config validation을 엄격히 둡니다.
+
+```text
+async_hpt.enabled == true:
+  algorithm.adv_estimator == grpo
+  algorithm.norm_adv_by_std_in_grpo == false
+  actor_rollout_ref.actor.policy_loss.loss_mode is a supported base policy objective
+  async_hpt.loss_aggregation == prompt_equal
+  async_hpt.rl_old_logprob_source == rollout
+  async_hpt.tau_dataset_path is not null
+  actor_rollout_ref.rollout.calculate_log_probs == true
+  algorithm.rollout_correction.bypass_mode == false
+  algorithm.rollout_correction.rollout_is == null
+  algorithm.rollout_correction.rollout_rs == null
+```
+
+여기서 `algorithm.adv_estimator=grpo`와 `actor_rollout_ref.actor.policy_loss.loss_mode=vanilla`는 서로 다른 층위입니다. `grpo`는 reward를 group-relative advantage로 바꾸는 estimator이고, `vanilla`는 veRL에 원래 등록되어 있는 PPO-style clipped policy objective입니다. 따라서 HPT v1의 RL branch는 "GRPO advantage + vanilla policy objective" 조합으로 시작합니다. `actor_rollout_ref.actor.policy_loss.loss_mode=grpo` 같은 설정은 잘못된 층위이므로 validation에서 막습니다.
+
+`actor_rollout_ref.actor.policy_loss.loss_mode`는 HPT 전용 값으로 바꾸지 않습니다. 이 필드는 계속 `vanilla`, `cispo`, `gspo` 같은 base actor policy objective를 고르는 자리입니다. HPT는 그 위에서 RL/SFT mixed batch, SFT detach-reference, branch-aware correction exclusion, prompt-equal aggregation을 처리하는 wrapper입니다. v1 구현은 HPT token-objective adapter가 준비된 `vanilla`만 허용하고, CISPO/GSPO는 해당 adapter가 생긴 뒤 fail-closed whitelist에 추가합니다.
+
+`actor_rollout_ref.actor.loss_agg_mode`는 기존 veRL 호환 필드로 남겨 두되, HPT wrapper가 policy loss scalar를 만들 때는 사용하지 않습니다. 이건 조용히 무시하는 게 아니라, HPT loss가 별도 aggregation contract를 가진다는 명시적 분리입니다. entropy/KL/critic 같은 기존 경로에 `prompt_equal` 의미가 전파되지 않게 하기 위한 선택입니다.
+
+`strict_single_theta_gen`은 v1 config로 노출하지 않습니다. 현재 fully async active path에서는 `prepare_single_generation_data()`가 한 prompt를 `rollout.n`만큼 repeat하고, 그 묶음을 단일 `generate_sequences_single()` 호출로 보냅니다. 따라서 `RolloutSample` 하나가 여러 prompt나 여러 generation submission으로 쪼개지는 구조가 아닙니다. `min_global_steps`/`max_global_steps` span은 기존 fully async partial rollout 진단 지표로 계속 관찰하되, HPT v1의 사용자-facing knob로 두지 않습니다. 나중에 `partial_rollout=True`를 다시 적극적으로 켜고 group 내부 version span이 실제로 문제가 되면 내부 invariant나 drop policy로 승격합니다.
+
+`fail_on_missing_tau=false`가 기본입니다. SFT route가 선택되었는데 `prompt_uid`에 대응하는 `τ*`가 없으면 콘솔과 metric에 기록하고, 이미 생성된 RL rollout group으로 fallback합니다. 이 경우 `hpt/missing_tau_count`를 증가시키고 해당 sample은 SFT가 아니라 RL route로 queue에 넣습니다. 조용히 성공한 것처럼 처리하지는 않지만, 초안 실행에서 τ* coverage가 완벽하지 않다는 이유만으로 전체 run을 중단하지도 않습니다.
+
+**구현 완료 사항**
+
+아래는 실제 코드에 반영되었습니다.
+
+- [hpt_config.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_config.py:12): `AsyncHptConfig` Pydantic 모델과 `validate_async_hpt_config()` 추가
+- [fully_async_main.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_main.py:207): fully async entrypoint에서 Ray component 초기화 전에 HPT config validation 호출
+- [fully_async_ppo_trainer.yaml](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/config/fully_async_ppo_trainer.yaml:28): `async_hpt` 기본 block 추가, 기본값은 `enabled: False`
+- [fully_async_ppo_megatron_trainer.yaml](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/config/fully_async_ppo_megatron_trainer.yaml:28): megatron fully async config에도 동일 block 추가
+- [test_async_hpt_config.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_config.py:1): HPT v1 config validation 테스트 추가. 단순 validation 함수뿐 아니라 `fully_async_main.main.__wrapped__()`를 호출해 invalid HPT config가 `auto_set_device`/`run_ppo` 이전에 fail-fast 되는지, valid config가 `FullyAsyncTaskRunner`로 `run_ppo`까지 전달되는지도 검증합니다.
+
+현재 validation은 `async_hpt.enabled=false`에서는 no-op입니다. `async_hpt.enabled=true`에서는 다음 조합을 fail-closed로 막습니다.
+
+- `tau_dataset_path` 누락
+- `algorithm.adv_estimator != grpo`
+- `algorithm.norm_adv_by_std_in_grpo != false`
+- `actor_rollout_ref.actor.policy_loss.loss_mode=grpo`처럼 advantage estimator와 policy objective 층위를 혼동한 설정
+- v1 whitelist 밖의 base policy objective. 현재는 `vanilla`만 허용
+- `actor_rollout_ref.rollout.calculate_log_probs != true`
+- `algorithm.rollout_correction.bypass_mode != false`
+- `algorithm.rollout_correction.rollout_is != null`
+- `algorithm.rollout_correction.rollout_rs != null`
+- `async_hpt.loss_aggregation != prompt_equal`
+- `async_hpt.rl_old_logprob_source != rollout`
+
+검증한 명령은 다음입니다.
+
+```bash
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest tests/experimental/fully_async_policy/test_async_hpt_config.py -q
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m py_compile \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py \
+  verl/experimental/fully_async_policy/hpt_config.py \
+  verl/experimental/fully_async_policy/fully_async_main.py
+bash -n WebOSWorld/run_qwen35_webgym_fully_async_hpt_tool_veomni.sh
+```
+
+주의: 이 단계는 gate, `τ*` materializer, `DataProto` schema normalizer, actor-loss wrapper를 아직 구현하지 않습니다. 현재 구현된 것은 HPT를 켰을 때 잘못된 실행 조합을 초기에 차단하는 config 계약입니다.
+
+**2단계: `τ*` 데이터 로더와 AgentLoopOutput adapter**
+
+가장 먼저 필요한 건 gold trajectory dataset입니다. 이건 단순 answer token이 아니라 우리가 정리한 fixed multimodal trajectory입니다. 다만 저장 포맷은 최대한 작게 둡니다.
+
+현재 1~7단계 구현은 `tau_dataset_path`가 `prompt_uid`, `messages` column을 가진 `τ*` parquet를 가리키는 형태로 동작합니다. 이 방식은 구현을 빠르게 안정화하는 데는 충분했지만, RL prompt parquet와 `τ*` parquet가 따로 움직이므로 `prompt_uid` coverage를 운영자가 계속 맞춰야 합니다. 8단계에서는 이를 **하나의 prompt-level HPT parquet**로 정리합니다.
+
+8단계 목표 parquet의 source of truth는 prompt 1개당 한 row입니다.
+
+```python
+{
+  "prompt_uid": "...",
+  "prompt": [...],              # RL rollout initial prompt, existing RLHFDataset input
+  "tau_messages": [             # optional/nullable tau* transcript
+    {"role": "system", "content": "..."},
+    {"role": "user", "content": ...},
+    {"role": "assistant", "content": ...},
+    {"role": "tool", "content": ...},
+    ...
+  ],
+}
+```
+
+`system` prompt도 `tau_messages` 안에 저장하고, per-row `format`, tokenized cache, 별도 `tau_id`는 v1에서 생략합니다. `prompt_uid`는 RL 입력 parquet의 HPT lookup key와 정확히 같아야 합니다. 8단계 이후에는 RL 입력 parquet와 `τ*` parquet를 따로 맞추는 대신, 같은 row의 `prompt_uid`와 `tau_messages`가 그 관계를 표현합니다. `tau_messages`는 optional/nullable입니다. 값이 없으면 해당 prompt는 `τ*` coverage가 없는 것으로 보고, SFT route가 선택되더라도 기존 합의처럼 콘솔 warning/metric을 남긴 뒤 generated RL rollout group으로 fallback합니다. 나중에 한 prompt에 여러 teacher demo를 쓰고 싶을 때만 `demo_id` 같은 보조 key를 추가합니다. 기존 veRL 학습용 `uid`와 혼동하지 않기 위해, HPT v1에서는 prompt-level source id를 계속 별도 `prompt_uid` column으로 둡니다.
+
+여기서 “image + token fixed sequence”는 저장 개념이지 actor 입력 형식이 아닙니다. actor 입력에서는 image placeholder token ids와 `multi_modal_inputs`가 processor 기준으로 정합해야 합니다. 따라서 HPT v1은 `DataProto`를 밑바닥부터 새로 만드는 materializer를 크게 만들지 않습니다. 대신 `τ* messages`를 기존 rollout이 끝난 뒤의 중간 산출물인 `AgentLoopOutput`과 같은 계약으로 바꾸고, 기존 `AgentLoopOutputMaterializerMixin` 경로가 padding, `multi_modal_inputs`, `position_ids`, 최종 `DataProto` 생성을 맡게 합니다.
+
+adapter의 핵심 변환은 단순합니다.
+
+```text
+messages
+  -> role-aware tokenization
+  -> prompt_ids / response_ids split
+  -> response_mask
+  -> multi_modal_data
+  -> AgentLoopOutput
+  -> existing AgentLoopOutputMaterializerMixin
+  -> multi_modal_inputs / position_ids
+  -> DataProto row
+```
+
+split 규칙은 rollout convention과 맞춥니다. 첫 supervised assistant message 이전까지는 `prompt_ids`입니다. 첫 assistant target부터 마지막 trajectory token까지는 `response_ids`입니다. `response_ids` 안에서 assistant/action token은 `response_mask=1`, tool result/user observation/system-like context/padding token은 `response_mask=0`입니다. 즉 observation image/text는 조건부 context이고, loss target은 assistant가 생성해야 하는 action/token 구간뿐입니다.
+
+이미지는 parquet에 processor output으로 저장하지 않고 image ref 또는 message content 안의 image entry로 저장합니다. adapter는 이미지 payload를 `AgentLoopOutput.multi_modal_data`에 보존하고, 기존 materializer가 processor를 호출해 `multi_modal_inputs`, `image_grid_thw`, `pixel_values`, `position_ids`를 재생성합니다. 이미지 수, placeholder token 수, `image_grid_thw`/`pixel_values`, `position_ids`, `response_mask` 길이가 서로 맞지 않으면 학습 가능한 SFT row가 아니라 materialization failure로 봅니다.
+
+SFT payload는 queue에 무거운 tensor를 싣지 않고 최소 정보만 싣습니다.
+
+```python
+HptSftPayload(
+  prompt_uid=...,
+  messages=...,
+)
+```
+
+그리고 trainer-side assembly에서 `messages`를 먼저 `AgentLoopOutput`으로 바꾼 뒤 기존 materializer를 통해 `DataProto`로 materialize합니다. 이렇게 하면 rollouter가 거대한 multimodal tensor를 queue에 직접 싣지 않아도 되고, 저장 데이터도 직관적인 trajectory transcript로 유지됩니다. 또한 padding, `input_ids`, `attention_mask`, `multi_modal_inputs`, `position_ids` 계산은 기존 fully async rollout materialization 경로와 최대한 동일하게 유지됩니다.
+
+이 단계의 구현 범위는 `τ*` dataset record validation, duplicate `prompt_uid` 차단, `HptSftPayload` 정의, 그리고 `HptSftPayload -> AgentLoopOutput` adapter까지입니다. RL/SFT mixed concat을 위한 dummy `rollout_log_probs`, SFT pseudo `rm_scores`, `hpt_*` tensor field, padding neutralization은 다음 단계의 `HptBatchAssembler`와 schema normalizer 책임입니다.
+
+adapter가 만드는 `AgentLoopOutput`은 아래 invariant를 만족해야 합니다.
+
+```text
+AgentLoopOutput invariant:
+  - prompt_ids는 첫 supervised assistant target 이전 context token
+  - response_ids는 첫 supervised assistant target부터 마지막 trajectory token
+  - len(response_ids) == len(response_mask)
+  - assistant token은 response_mask=1
+  - user/tool/system/observation token은 response_mask=0
+  - response_mask.sum() > 0
+  - response_logprobs is None
+  - reward_score is None
+  - multi_modal_data는 tau_messages 안의 이미지/비디오 payload를 보존
+```
+
+`reward_score=None`으로 두는 이유는 이 adapter가 SFT pseudo reward를 결정하지 않기 때문입니다. SFT의 `rm_scores.sum() == beta` 처리는 기존 GRPO advantage 경로와 mixed schema를 동시에 아는 `HptBatchAssembler`에서 수행합니다. 이렇게 해야 `τ*` adapter는 "저장 trajectory를 rollout output 계약으로 바꾸는 일"만 맡고, 학습 가중치와 loss-visible field는 assembler가 한 곳에서 관리합니다.
+
+**구현 완료 사항**
+
+아래는 실제 코드에 반영되었습니다.
+
+- [hpt_payload.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_payload.py:16): `HptSftPayload` Pydantic 모델 추가. `prompt_uid` 공백/빈 값, 허용되지 않는 role, content 누락, assistant target 부재를 fail-closed로 막습니다.
+- [hpt_payload.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_payload.py:52): `HptTauStore` 추가. 현재 구현은 parquet에서 `prompt_uid`와 `messages`를 읽고, 중복 `prompt_uid`는 ambiguous `τ*`로 보고 즉시 에러를 냅니다. 8단계에서 unified parquet의 `tau_messages` column을 읽도록 확장합니다.
+- [hpt_payload.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_payload.py:90): `HptTauToAgentLoopOutputAdapter` 추가. `messages`를 role-aware tokenization으로 `prompt_ids`, `response_ids`, `response_mask`, `multi_modal_data`를 가진 `AgentLoopOutput`으로 바꿉니다.
+- [test_async_hpt_tau_adapter.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py:1): adapter와 store의 실질 동작 테스트 추가. 단순 존재 확인이 아니라, parquet schema/중복 차단, assistant/tool 경계 기반 mask, multimodal payload 보존, 기존 `AgentLoopWorker.materialize_raw_outputs_sync()` 경로를 통한 `DataProto` materialization, `DataProto.check_consistency()`, `DataProto.concat()`까지 검증합니다.
+
+현재 adapter는 `DataProto`를 직접 만들지 않습니다. 실제로는 아래 경계까지만 책임집니다.
+
+```text
+HptSftPayload(messages)
+  -> HptTauToAgentLoopOutputAdapter
+  -> AgentLoopOutput(response_mask/multi_modal_data 포함)
+  -> existing AgentLoopWorker materializer
+  -> DataProto
+```
+
+따라서 SFT의 dummy `rollout_log_probs`, pseudo `rm_scores`, `hpt_is_sft`, `hpt_seq_weight`, padding neutralization은 아직 만들지 않습니다. 이 값들은 RL/SFT mixed schema와 beta/alpha를 동시에 알아야 하므로 다음 단계의 `HptBatchAssembler` 책임으로 남겨 둡니다. `response_logprobs=None`, `reward_score=None`을 유지하는 것도 이 경계 설정 때문입니다.
+
+검증한 명령은 다음입니다.
+
+```bash
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py -q
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest tests/experimental/fully_async_policy/test_async_hpt_config.py -q
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m py_compile \
+  verl/experimental/fully_async_policy/hpt_payload.py \
+  tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py \
+  verl/experimental/fully_async_policy/hpt_config.py \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py \
+  verl/experimental/fully_async_policy/fully_async_main.py
+bash -n WebOSWorld/run_qwen35_webgym_fully_async_hpt_tool_veomni.sh
+```
+
+결과는 `test_async_hpt_tau_adapter.py` 8개 통과, `test_async_hpt_config.py` 14개 통과, 두 파일 통합 실행 22개 통과, `py_compile`과 `bash -n` exit 0입니다. tau adapter 테스트는 `AgentLoopWorker`의 기존 synchronous materialization 메서드와 `DataProto` consistency/concat 계약을 실제로 호출합니다. 그래서 2단계가 "새로운 τ* transcript를 기존 fully async rollout materialization 계약으로 넘길 수 있는가"를 직접 확인합니다. 다만 실제 Qwen3.5-VL processor와 실이미지를 태우는 통합 테스트는 모델/asset 의존도가 크므로, 이번 단계에서는 image/video payload를 `multi_modal_data`로 보존하고 기존 materializer 진입점까지 정합하게 전달하는 것을 검증 경계로 둡니다.
+
+**3단계: rollouter에 gate 삽입**
+
+삽입 위치는 [fully_async_rollouter.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py:611)의 `_process_single_sample_streaming()` 직후가 적절합니다.
+
+여기서는 `HptRolloutGate`를 호출합니다. 이 클래스의 책임은 route decision까지만입니다.
+
+```text
+HptRolloutGate:
+  - generation 전 원본 prompt_uid 보존
+  - rollout 결과에서 success_score_key 추출
+  - P = mean(score > success_threshold) 계산
+  - gamma와 비교해 RL/SFT route 확정
+  - SFT route면 tau_store[prompt_uid]에서 messages 조회
+  - RolloutSample.full_batch와 RolloutSample.hpt_route 갱신
+```
+
+`HptRolloutGate`는 `DataProto` schema normalize, advantage 계산, actor loss 계산을 하지 않습니다. 이 경계가 중요합니다. gate는 “어떤 payload를 queue에 넣을지”만 결정하고, 학습 가능한 batch로 만드는 일은 trainer-side assembler가 맡습니다.
+
+`uid`와 `prompt_uid`는 역할을 국소적으로 분리합니다. 기존 `uid` overwrite는 제거하지 않습니다. veRL의 PPO/GRPO 경로에서 `uid`는 advantage grouping, prefix grouping, balance에서 쓰는 runtime training group id입니다. fully async rollouter가 generation 이후 output row의 `uid`를 `uid_{sample_id}`로 덮는 것도 이 의미를 유지하기 위한 처리입니다.
+
+반면 `prompt_uid`는 HPT 전용 source id입니다. τ* lookup에만 쓰며, advantage grouping이나 balance에는 쓰지 않습니다. 따라서 `prompt_uid`는 generation 결과에 붙는 `uid`에서 읽으면 안 됩니다. generation 전에 `rollout_sample.full_batch.non_tensor_batch["prompt_uid"]`에서 읽어 `hpt_route["prompt_uid"]`로 보존합니다. 입력 RL parquet와 τ* parquet는 모두 같은 `prompt_uid`를 명시해야 하며, 없거나 중복되면 `index` fallback 없이 fail closed합니다.
+
+현재 흐름:
+
+```python
+ret = await generate_sequences_single(...)
+rollout_sample.full_batch = ret
+put_sample(rollout_sample)
+```
+
+HPT enabled일 때만 다음으로 바꿉니다.
+
+```python
+prompt_uid = extract_prompt_uid_before_generation(rollout_sample.full_batch)
+ret = await generate_sequences_single(...)
+group_uid = f"uid_{rollout_sample.sample_id}"
+assign_training_group_uid(ret, group_uid)
+scores = extract_group_scores(ret)
+P = mean(score > threshold)
+
+if P <= gamma:
+    messages = tau_store.get(prompt_uid)
+    if messages is None:
+        log_missing_tau(prompt_uid)
+        rollout_sample.full_batch = ret
+        rollout_sample.hpt_route = {is_sft: False, missing_tau: True, prompt_uid: prompt_uid, group_uid: group_uid, ...}
+    else:
+        rollout_sample.full_batch = HptSftPayload(prompt_uid=prompt_uid, messages=messages)
+        rollout_sample.hpt_route = {is_sft: True, prompt_uid: prompt_uid, group_uid: group_uid, ...}
+else:
+    rollout_sample.full_batch = ret
+    rollout_sample.hpt_route = {is_sft: False, prompt_uid: prompt_uid, group_uid: group_uid, ...}
+
+put_sample(rollout_sample)
+```
+
+`scores`는 rollout 결과의 per-row `reward_extra_info` 또는 exported extra field에서 `success_score_key`를 읽어 만듭니다. 이때 `ret`는 이미 materialized된 `DataProto`일 수도 있고, trainer-side materialization을 기다리는 `DeferredAgentLoopOutputs`일 수도 있으므로 `extract_group_scores()`는 두 형태를 모두 지원해야 합니다. active path에서는 `RolloutSample` 하나가 한 prompt의 `n=8` rollout group이므로, `P`는 그 8개 row에 대해 계산합니다. score가 없거나 row 수가 `n`과 맞지 않으면 gate 판단을 임의로 하지 말고 fail closed합니다.
+
+여기서 중요한 점은 `MessageQueue`는 그대로 둔다는 겁니다. queue는 route를 몰라도 됩니다. HPT 의미는 `RolloutSample.hpt_route`와 trainer assembly가 처리합니다.
+
+**구현 완료 사항**
+
+아래는 실제 코드에 반영되었습니다.
+
+- [hpt_gate.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_gate.py:15): `HptRouteMetadata` Pydantic 모델 추가. route decision의 `prompt_uid`, `group_uid`, SFT 여부, missing tau fallback, success 통계를 명시적으로 보관합니다.
+- [hpt_gate.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_gate.py:38): `build_hpt_rollout_gate()` 추가. `async_hpt.enabled=false`에서는 no-op이고, enabled일 때 `tau_dataset_path`에서 `HptTauStore`를 로드해 rollouter-side gate를 만듭니다.
+- [hpt_gate.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_gate.py:50): `HptRolloutGate` 추가. `DataProto`와 `DeferredAgentLoopOutputs` 양쪽에서 `success_score_key`를 추출하고, `P = mean(score > threshold)`를 계산해 RL/SFT route를 확정합니다.
+- [hpt_gate.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_gate.py:167): `assign_training_group_uid()` 추가. 기존 fully async의 `uid_{sample_id}` runtime group id 부여를 `DataProto`/`DeferredAgentLoopOutputs` 양쪽에 공통 적용합니다.
+- [hpt_gate.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_gate.py:183): generated RL payload에도 `prompt_uid`를 보존하거나, 이미 있으면 source `prompt_uid`와 일치하는지 검증합니다. 이 값은 lookup source id이고 `uid`는 GRPO runtime group id라는 분리를 코드에서 보장합니다.
+- [detach_utils.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/detach_utils.py:50): `RolloutSample.hpt_route` optional field 추가. regular RL path에서는 `None`으로 남습니다.
+- [fully_async_rollouter.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py:226): rollouter 초기화 시 HPT gate를 feature-gated로 구성합니다.
+- [fully_async_rollouter.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py:613): generation 전 source batch를 보존하고, generation 후 queue put 전에 `HptRolloutGate.route_rollout_sample()`을 호출합니다. HPT disabled path는 기존처럼 generated payload에 runtime `uid`만 부여합니다.
+- [test_async_hpt_gate.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_gate.py:1): 3단계 TDD 테스트 추가. `DataProto`/`DeferredAgentLoopOutputs` score 추출, RL route, SFT route, missing tau fallback, `fail_on_missing_tau`, missing/mixed `prompt_uid`, score count mismatch, missing score, generated `prompt_uid` conflict, `build_hpt_rollout_gate()` config path를 검증합니다. WebGym reward에 가까운 `0.0`, fractional score, `1.0` 조합과 `score == success_threshold` 경계도 파라미터화해 `score > threshold`와 `P <= gamma` 라우팅 계약을 고정합니다.
+
+검증한 명령은 다음입니다.
+
+```bash
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py \
+  tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py \
+  tests/experimental/fully_async_policy/test_async_hpt_gate.py -q
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m py_compile \
+  verl/experimental/fully_async_policy/hpt_config.py \
+  verl/experimental/fully_async_policy/hpt_payload.py \
+  verl/experimental/fully_async_policy/hpt_gate.py \
+  verl/experimental/fully_async_policy/detach_utils.py \
+  verl/experimental/fully_async_policy/fully_async_rollouter.py \
+  verl/experimental/fully_async_policy/fully_async_main.py \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py \
+  tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py \
+  tests/experimental/fully_async_policy/test_async_hpt_gate.py
+bash -n WebOSWorld/run_qwen35_webgym_fully_async_hpt_tool_veomni.sh
+```
+
+결과는 세 테스트 파일 통합 실행 41개 통과, `py_compile`과 `bash -n` exit 0입니다. 단, 3단계는 route decision과 queue payload 교체까지만 구현합니다. SFT route가 실제 learner batch로 들어가는 처리는 4단계 `HptBatchAssembler`에서 담당합니다.
+
+**4단계: assembly에서 RL/SFT schema 통일**
+
+수정 위치는 [detach_utils.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/detach_utils.py:388)의 `assemble_batch_from_rollout_samples()`입니다.
+
+여기서는 `HptBatchAssembler`를 호출합니다. 이 클래스는 route를 다시 판단하지 않습니다. queue에 들어온 `RolloutSample.hpt_route`를 신뢰하되, 그 metadata와 payload가 서로 맞는지는 엄격히 검증합니다.
+
+```text
+HptBatchAssembler:
+  - RolloutSample.hpt_route 검증
+  - RL route면 기존 DataProto 또는 DeferredAgentLoopOutputs materialize
+  - SFT route면 HptSftPayload(messages) -> AgentLoopOutput으로 변환
+  - AgentLoopOutput을 기존 materializer로 DataProto row materialize
+  - RL/SFT 공통 schema normalize
+  - hpt_* tensor field 부여
+  - padding row neutralization 준비
+```
+
+여기서 표현 층위를 명확히 분리합니다.
+
+```text
+Queue payload:
+  RL route:
+    RolloutSample.full_batch = DataProto | DeferredAgentLoopOutputs
+
+  SFT route:
+    RolloutSample.full_batch = HptSftPayload(prompt_uid, messages)
+
+Assembler internal materialization:
+  RL route:
+    DataProto or DeferredAgentLoopOutputs
+      -> existing RL materialization path
+      -> DataProto
+
+  SFT route:
+    HptSftPayload(messages)
+      -> HptTauToAgentLoopOutputAdapter
+      -> AgentLoopOutput
+      -> existing AgentLoopOutputMaterializerMixin path
+      -> DataProto
+
+Actor input:
+  RL/SFT rows are both DataProto rows with the same effective schema.
+```
+
+따라서 “SFT를 AgentLoopOutput 경로로 통일한다”는 말은 queue에 `AgentLoopOutput`을 직접 넣는다는 뜻이 아닙니다. queue에는 사람이 읽을 수 있는 source transcript인 `HptSftPayload`를 싣고, trainer-side assembler가 tokenizer/processor/chat template 책임을 가진 materialization 단계에서 `AgentLoopOutput`으로 바꿉니다. 이렇게 해야 `HptRolloutGate`는 route decision만 담당하고, assistant/tool boundary, multimodal payload, `response_mask`, `position_ids` 같은 actor-input 계약은 assembler/materializer 쪽에서 한 번에 관리됩니다.
+
+구체적으로 네 가지를 합니다.
+
+1. RL `DataProto`는 기존처럼 materialize
+2. SFT payload는 `HptTauToAgentLoopOutputAdapter`로 `AgentLoopOutput`을 만든 뒤 기존 materializer로 `DataProto` 생성
+3. RL/SFT `DataProto` 모두에 공통 HPT tensor/non-tensor field 부여
+4. `DataProto.concat()` 전에 schema normalizer를 통과시켜 RL/SFT key mismatch를 제거
+
+필수 field는 이 정도입니다.
+
+```python
+hpt_is_sft           # tensor [bs], RL=0, SFT=1
+hpt_seq_weight       # tensor [bs], RL=alpha/n, SFT=1.0, padding=0
+hpt_length_divisor   # tensor [bs], RL=L_max, SFT=#supervised_tokens, padding=1
+hpt_loss_denominator # tensor [bs] 또는 scalar tensor, actor update 전체 B_eff
+```
+
+그리고 `uid`는 중요합니다. 여기서 `uid`는 원본 prompt id가 아니라 기존 veRL이 소비하는 runtime training group id입니다. RL group은 `HptRolloutGate`가 부여한 같은 `group_uid`를 유지하고, SFT는 `sft_{group_uid}`처럼 RL group과 충돌하지 않는 singleton `uid`를 줍니다. 그래야 RL advantage grouping과 SFT accounting이 섞이지 않습니다. 원본 τ* lookup key인 `prompt_uid`는 `hpt_route`와 optional debug non-tensor field로만 유지하고, GRPO grouping에는 쓰지 않습니다.
+
+`HptBatchAssembler` 내부에는 `normalize_hpt_training_batch(batch, route)` 같은 작은 helper를 둡니다.
+
+```python
+normalize_hpt_training_batch:
+  - missing tensor keys 채우기
+  - missing non_tensor keys 채우기
+  - SFT rollout_log_probs dummy 생성
+  - SFT rm_scores pseudo reward 생성: rm_scores.sum() == beta
+  - SFT reward extra defaults 생성
+  - SFT min_global_steps/max_global_steps 생성
+  - processing_times/tool_calls_times defaults 생성
+  - hpt_* tensor fields 생성
+  - padding row의 hpt_seq_weight=0 보장
+```
+
+이 helper의 목적은 HPT 알고리즘 처리가 아니라 veRL batch contract를 만족시키는 것입니다. 특히 현재 fully async assembly는 non-tensor key mismatch를 에러로 처리하므로, RL/SFT mixed batch에서는 normalizer가 필수입니다.
+
+normalizer는 permissive converter가 아니라 invariant checker입니다. 기본값을 채울 수 있는 필드만 채우고, 의미를 복원할 수 없는 불일치는 즉시 에러로 처리합니다. 예를 들어 `rollout_log_probs`, timing 필드처럼 SFT에서 neutral dummy가 허용되는 값은 생성할 수 있습니다. 반면 `rm_scores`는 SFT advantage를 만들기 위한 pseudo reward이므로 단순 0 dummy로 두면 안 됩니다. active config에서는 `algorithm.use_kl_in_reward=False`이고 `adv_estimator=grpo`이므로, SFT singleton row의 `rm_scores.sum() == beta`가 되면 기존 GRPO advantage 계산을 통해 사실상 `advantage = beta * response_mask`가 됩니다.
+
+반대로 `input_ids`/`attention_mask`/`position_ids`/`response_mask`/`multi_modal_inputs`의 row alignment나 multimodal 정합성 오류는 dummy로 덮으면 안 됩니다. 이 필드들은 actor forward와 supervised target boundary를 직접 결정하므로, 틀리면 materialization failure로 처리합니다.
+
+4단계 구현 결과는 아래와 같습니다.
+
+- [hpt_assembler.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_assembler.py)는 `HptBatchAssembler`를 추가합니다.
+- [detach_utils.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/detach_utils.py:418)는 `async_hpt.enabled=true`일 때만 `HptBatchAssembler`를 호출합니다. HPT off 경로는 기존 deferred/DataProto materialization을 유지합니다.
+- RL route는 `DataProto` 또는 `DeferredAgentLoopOutputs`를 기존 materializer 경로로 처리합니다.
+- SFT route는 `HptSftPayload -> HptTauToAgentLoopOutputAdapter -> AgentLoopOutput -> AgentLoopWorker.materialize_raw_outputs_sync()` 경로로 처리합니다.
+- SFT row에는 `rollout_log_probs=0`, `rm_scores.sum()==beta`, `uid=sft_{group_uid}`, `min_global_steps=max_global_steps=0`을 부여합니다.
+- RL row에는 `rollout_log_probs`, `rm_scores`, `uid`, `prompt_uid`, `min_global_steps`, `max_global_steps`가 없거나 route metadata와 충돌하면 fail closed합니다.
+- RL/SFT 공통으로 `hpt_is_sft`, `hpt_seq_weight`, `hpt_length_divisor`, `hpt_loss_denominator`를 `DataProto.batch` tensor field로 추가합니다.
+- 디버깅과 fallback 가시성을 위해 `hpt_group_uid`, `hpt_route_is_sft`, `hpt_missing_tau`, `hpt_success_probability`를 `DataProto.non_tensor_batch` metadata로 보존합니다.
+- `DataProto.concat()` 전 non-tensor schema를 union-normalize하고, tensor schema mismatch는 dummy로 덮지 않고 에러로 처리합니다.
+- padding row는 기존 `response_mask`, `rm_scores`, `rollout_log_probs` neutralization에 더해 `hpt_seq_weight=0`, `hpt_is_sft=false`, `hpt_length_divisor=1`을 보장합니다.
+
+4단계 테스트는 [test_async_hpt_assembler.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_assembler.py)에 추가했습니다. RED 단계에서는 기존 assembly가 `HptSftPayload`를 `DataProto`처럼 처리하려다 실패하고, SFT route에 DataProto가 들어오거나 RL route에 `rollout_log_probs`가 없어도 조용히 통과하는 것을 확인했습니다. GREEN 이후 검증한 케이스는 SFT-only materialization, RL/SFT mixed schema, prompt-equal denominator, SFT route payload type mismatch, SFT prompt_uid mismatch, RL missing rollout_log_probs, padding neutralization입니다.
+
+추가로 [test_async_hpt_integration.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_integration.py)는 실제 async 흐름에 가깝게 `prepare_single_generation_data -> FullyAsyncRollouter._process_single_sample_streaming -> cloudpickle queue payload -> FullyAsyncTrainer._get_samples_from_queue -> HptBatchAssembler -> DataProto` 경로를 검증합니다. 여기서는 RL success, SFT route, missing tau fallback, `DeferredAgentLoopOutputs` RL payload와 SFT payload의 mixed concat을 함께 확인합니다.
+
+실행한 검증 명령은 아래입니다.
+
+```bash
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_async_hpt_assembler.py -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py \
+  tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py \
+  tests/experimental/fully_async_policy/test_async_hpt_gate.py \
+  tests/experimental/fully_async_policy/test_async_hpt_assembler.py \
+  tests/experimental/fully_async_policy/test_async_hpt_integration.py -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m py_compile \
+  verl/experimental/fully_async_policy/hpt_assembler.py \
+  verl/experimental/fully_async_policy/detach_utils.py \
+  tests/experimental/fully_async_policy/test_async_hpt_assembler.py \
+  tests/experimental/fully_async_policy/test_async_hpt_integration.py
+
+bash -n WebOSWorld/run_qwen35_webgym_fully_async_hpt_tool_veomni.sh
+```
+
+결과는 assembler 테스트 6개 통과, integration 테스트 2개 통과, HPT 1-4단계 테스트 통합 49개 통과, `py_compile`과 `bash -n` exit 0입니다.
+
+**5단계: trainer advantage 경로 재사용**
+
+기본 방향은 기존 GRPO advantage 경로를 최대한 그대로 쓰는 것입니다. HPT를 위해 `_fit_compute_advantage()`를 크게 갈라 새 custom path를 만들기보다, SFT row를 기존 GRPO가 이해할 수 있는 singleton group으로 표현합니다.
+
+구체적으로 SFT row는 아래 조건을 만족해야 합니다.
+
+```text
+SFT row:
+  uid = sft_{group_uid}          # RL group과 충돌하지 않는 singleton group
+  response_mask = assistant target token만 1
+  rm_scores.sum() = beta         # pseudo reward
+```
+
+현재 GRPO advantage 구현은 singleton group에 대해 mean=0, std=1로 처리합니다. 따라서 SFT singleton row의 reward sum이 `beta`이면 기존 GRPO 계산 결과는 사실상 `advantage = beta * response_mask`가 됩니다. RL row는 기존처럼 같은 `group_uid`를 공유하는 `n`개 rollout group으로 들어가므로 group mean 기반 GRPO advantage를 그대로 받습니다.
+
+이 방식에서는 SFT row를 GRPO 함수에서 완전히 제외하지 않습니다. 대신 RL과 섞이지 않는 singleton `uid`를 부여해 기존 GRPO contract 안에서 SFT를 표현합니다. padding row는 기존 padding처럼 `response_mask=0`, `rm_scores=0`이고, 추가로 `hpt_seq_weight=0`을 보장해 loss numerator와 denominator에 들어가지 않게 합니다.
+
+따라서 이 단계의 구현 변경은 `_fit_compute_advantage()`를 우회하는 큰 helper가 아니라, `HptBatchAssembler`가 SFT `uid`와 `rm_scores`를 올바르게 만들었는지 검증하는 쪽으로 제한합니다. 단, 나중에 `algorithm.use_kl_in_reward=True`, GRPO 외 advantage estimator, 또는 SFT beta를 reward가 아닌 별도 field로 처리하는 설정을 지원하려면 이때는 HPT 전용 advantage helper가 필요합니다.
+
+5단계 구현 결과는 아래와 같습니다.
+
+- production advantage code는 새로 갈라 만들지 않았습니다. 기존 [ray_trainer.py](/NHNHOME/OSWorld/verl/trainer/ppo/ray_trainer.py)의 `compute_advantage()`와 GRPO advantage 구현을 그대로 재사용합니다.
+- [hpt_assembler.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_assembler.py)는 SFT row를 `uid=sft_{group_uid}` singleton group으로 만들고, supervised 마지막 token에 `beta` pseudo reward를 넣어 `rm_scores.sum()==beta`가 되게 합니다.
+- [test_async_hpt_advantage.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_advantage.py:1)는 실제 `compute_advantage(..., adv_estimator=GRPO)`를 호출해 RL group advantage와 SFT singleton advantage가 한 batch 안에서 동시에 맞는지 검증합니다.
+- [test_async_hpt_assembler.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_assembler.py:1)에는 assembler가 만든 SFT singleton이 기존 `extract_reward()`와 `compute_advantage()` 경로에 들어갔을 때 `advantage=beta * response_mask`가 되는 통합 케이스를 추가했습니다.
+
+**6단계: actor loss에 HPT wrapper 추가**
+
+이게 핵심입니다. SFT의 `ref = logp.detach()`는 bash나 batch preprocessing으로 못 만듭니다. actor forward 내부의 `log_prob`가 있어야 합니다.
+
+HPT는 `actor_rollout_ref.actor.policy_loss.loss_mode`의 새 알고리즘으로 넣지 않습니다. 이 필드는 기존처럼 base policy objective를 고르는 자리입니다.
+
+```yaml
+async_hpt.enabled=true
+actor_rollout_ref.actor.policy_loss.loss_mode=vanilla   # v1 base
+```
+
+따라서 구현 형태는 "새 loss mode 등록"이 아니라 `ppo_loss()` 주변의 HPT wrapper입니다. HPT field가 없는 기존 batch는 현재 경로를 그대로 타고, HPT field가 있는 mixed batch만 wrapper 경로를 탑니다.
+
+```text
+base_loss_mode = actor_rollout_ref.actor.policy_loss.loss_mode
+
+if not hpt_is_enabled_for_batch:
+  use existing policy loss dispatch unchanged
+else:
+  use HPT wrapper:
+    - build branch-aware effective_old_log_prob
+    - compute base token objective through a supported adapter
+    - aggregate with async_hpt.loss_aggregation=prompt_equal
+```
+
+v1에서는 `vanilla` PPO-clip token objective adapter만 먼저 지원합니다. CISPO/GSPO도 config 층위로는 같은 `policy_loss.loss_mode` 자리에 남겨야 하지만, HPT prompt-equal aggregation에 들어가려면 scalar loss 함수가 아니라 token/sequence-level objective를 꺼낼 수 있어야 합니다. 따라서 CISPO/GSPO는 HPT wrapper adapter가 생긴 뒤 fail-closed whitelist에 추가합니다. 이를 HPT 전용 loss mode로 뭉개면 HPT와 base actor loss의 축이 섞이고, 나중에 `HPT + CISPO`, `HPT + GSPO` 조합을 표현하기 어려워집니다.
+
+loss 내부에서:
+
+```python
+effective_old_log_prob = where(hpt_is_sft, log_prob.detach(), old_log_probs)
+ratio = exp(log_prob - effective_old_log_prob)
+```
+
+그러면 RL row는 선택된 base loss의 ratio 의미를 유지하고, SFT row는 forward ratio가 정확히 1이지만 gradient는 `log_prob`로 흐릅니다. `ratio=1.0`을 상수로 하드코딩하면 gradient가 사라지므로 반드시 `log_prob - log_prob.detach()` 형태를 보존해야 합니다.
+
+또 하나의 핵심은 rollout correction/rejection입니다. 비동기 RL의 correction helper는 `current_or_old_log_prob - rollout_log_probs`로 off-policy gap을 재고, 필요하면 `response_mask`를 깎거나 `rollout_is_weights`를 붙입니다. 이 계산은 RL row에는 의미가 있지만 SFT row에는 의미가 없습니다. SFT `τ*`는 rollout policy가 생성한 샘플이 아니며 `rollout_log_probs`는 dummy이기 때문입니다.
+
+따라서 HPT mode에서는 SFT row를 correction/rejection에서 제외합니다.
+
+```text
+RL row:
+  rollout correction/rejection 적용 가능
+  old_log_probs = rollout_log_probs 또는 기존 decoupled old anchor
+  loss ratio = exp(log_prob - old_log_probs)
+
+SFT row:
+  rollout correction/rejection 적용하지 않음
+  correction weight = 1 또는 neutral
+  response_mask 유지
+  loss ratio = exp(log_prob - log_prob.detach()) = 1
+```
+
+또한 여기서 기존 `agg_loss()`를 쓰지 않고 HPT 전용 aggregation을 합니다. 이 동작은 `actor_rollout_ref.actor.loss_agg_mode`의 새 값이 아니라 `async_hpt.loss_aggregation=prompt_equal`로만 활성화합니다.
+
+```python
+token_loss = ppo_clip(...)
+seq_loss = sum(token_loss * response_mask) / hpt_length_divisor
+loss = local_sum(hpt_seq_weight * seq_loss) / global_B_eff * dp_size
+```
+
+만약 `async_hpt.enabled=true`인데 `async_hpt.loss_aggregation`이 `prompt_equal`이 아니거나, 선택된 base loss mode에 HPT token objective adapter가 없으면 fail closed합니다. 반대로 `async_hpt.enabled=false`에서는 기존 `actor_rollout_ref.actor.loss_agg_mode` 의미를 그대로 유지합니다.
+
+6단계 구현 결과는 아래와 같습니다.
+
+- [core_algos.py](/NHNHOME/OSWorld/verl/trainer/ppo/core_algos.py:1278)에 `compute_policy_loss_vanilla_token_losses()`를 추가했습니다. 기존 vanilla PPO clipped objective를 token-level loss로 노출해, HPT wrapper가 같은 token objective를 다른 aggregation contract로 재사용할 수 있게 합니다.
+- [losses.py](/NHNHOME/OSWorld/verl/workers/utils/losses.py:35)는 `hpt_is_sft`, `hpt_seq_weight`, `hpt_length_divisor`, `hpt_loss_denominator`를 HPT loss-visible field로 명시적으로 select합니다. 일부 field만 있으면 partial HPT batch로 보고 fail closed합니다.
+- [losses.py](/NHNHOME/OSWorld/verl/workers/utils/losses.py:54)의 HPT wrapper는 `effective_old_log_prob = where(hpt_is_sft, log_prob.detach(), old_log_probs)`를 만들고, SFT dummy `old_log_probs`가 loss reference로 쓰이지 못하게 합니다.
+- HPT wrapper는 v1에서 base `policy_loss.loss_mode=vanilla`만 허용합니다. HPT batch인데 `cispo`/`gspo` 같은 adapter가 아직 없는 mode가 들어오면 즉시 `ValueError`를 냅니다.
+- prompt-equal aggregation은 `sum(hpt_seq_weight * seq_loss) / hpt_loss_denominator * dp_size` 형태로 계산합니다. 여기서 `seq_loss`는 token objective를 `response_mask`로 합산한 뒤 `hpt_length_divisor`로 나눈 값입니다.
+- `hpt/b_eff`와 `hpt/sft_nll` metric을 actor loss 경로에서 기록합니다. `hpt/sft_nll`은 optimization loss와 별도로 SFT token NLL을 읽기 위한 모니터링 값입니다.
+
+이건 generic actor loss 진입부를 건드리지만, HPT field가 없는 batch에서는 기존 loss dispatch를 그대로 호출하므로 기존 경로 영향은 작게 유지할 수 있습니다.
+
+주의할 점은 기존 `apply_bypass_mode()`를 그대로 쓰면 `old_log_probs = rollout_log_probs`가 전체 batch에 강제되고, 동시에 base `policy_loss.loss_mode`도 `bypass_mode`로 바뀔 수 있다는 것입니다. HPT에서는 SFT row의 `rollout_log_probs`가 dummy이므로 이 전처리 경로를 쓰지 않습니다. HPT wrapper 내부에서 `hpt_is_sft` row만 반드시 `log_prob.detach()`로 덮어써야 합니다. 즉 SFT ref는 preprocessing 단계에서 만들 수 없고 actor forward 이후에만 만들 수 있습니다.
+
+또한 기존 `compute_policy_loss_bypass_mode()`는 actor loss 내부에서 rollout correction/rejection을 계산할 수 있습니다. 이 경로를 재사용한다면 correction helper 호출 자체가 HPT-aware여야 합니다. SFT row를 helper 입력에서 제외하거나, helper 내부에서 `hpt_is_sft` row의 correction weight를 1로 두고 rejection mask를 원래 `response_mask`로 되돌려야 합니다. 단순히 loss ratio에서만 detach를 적용하면, SFT row가 그 전에 dummy `rollout_log_probs` 때문에 reject될 수 있습니다.
+
+`losses.py`의 `ppo_loss()`도 HPT mode를 알아야 합니다. 현재는 `response_mask`, `old_log_probs`, `advantages`만 select하므로 아래 field를 추가로 select하고 policy loss 함수에 넘겨야 합니다.
+
+```python
+hpt_is_sft
+hpt_seq_weight
+hpt_length_divisor
+hpt_loss_denominator
+```
+
+SFT NLL 모니터링도 여기에서 계산하는 것이 가장 자연스럽습니다. 다만 optimization loss는 detach-ref 구조 때문에 값 자체가 학습 진행도를 직접 의미하지 않으므로, 별도 metric으로 `-log_prob` masked mean을 기록합니다.
+
+6단계 테스트는 [test_async_hpt_loss.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_loss.py:1)에 추가했습니다. 테스트는 실제 `DataProto.to_tensordict()`, `tensordict_utils.assign_non_tensor()`, `ppo_loss()`를 호출합니다. SFT row의 dummy `old_log_probs=-100`이 무시되고 `log_prob.detach()`가 reference가 되는지, gradient가 `log_prob`로 흐르는지, RL/SFT mixed prompt-equal weight가 기대 loss와 gradient를 만드는지, unsupported base loss가 fail closed되는지 검증합니다.
+
+**7단계: branch-aware rollout correction/staleness 처리**
+
+bash threshold만으로는 부족합니다. HPT에서는 RL과 SFT 정책이 다릅니다. 여기서 두 개념을 분리합니다.
+
+```text
+version staleness:
+  current_param_version - theta_gen_version 같은 버전 차이
+
+off-policy correction:
+  logprob ratio로 측정한 policy mismatch
+  예: exp(current_or_old_log_prob - rollout_log_probs)
+```
+
+둘 다 RL row에는 의미가 있지만, SFT row에는 그대로 적용하면 안 됩니다. SFT `τ*`는 고정된 supervised trajectory이고 rollout policy가 생성한 샘플이 아니므로 `theta_gen_version`이나 `rollout_log_probs`를 기준으로 필터링하지 않습니다.
+
+trainer가 queue에서 sample을 꺼낼 때:
+
+- RL sample: `current_param_version - theta_gen_version > k_max`면 폐기
+- SFT sample: 폐기하지 않음
+- 단, `τ*` materialization 자체가 깨졌으면 fail closed
+- RL row: rollout correction/rejection 적용 가능
+- SFT row: rollout correction/rejection 제외, correction weight neutral, `response_mask` 유지
+
+이 로직은 queue actor보다 trainer collection 또는 `HptBatchAssembler` 진입부 쪽에 두는 게 낫습니다. `MessageQueue`는 단순 FIFO로 유지합니다. 단, 여기서 trainer-side가 RL/SFT route를 다시 판단한다는 뜻은 아닙니다. route decision은 이미 `HptRolloutGate`가 끝냈고, trainer-side는 route metadata의 staleness와 payload 정합성만 검증합니다.
+
+단, staleness 판정에 쓰는 `theta_gen_version`은 branch별로 해석이 다릅니다. RL은 rollout 생성 시점의 `max_global_steps` 또는 route metadata를 사용하고, SFT는 materialized fixed supervision이므로 learner policy version과 직접 비교하지 않습니다. 현재 active path에서는 한 `RolloutSample`이 단일 generation submission이므로 group 내부 단일성은 기본 구조에 맡기고, `min_global_steps != max_global_steps` span은 우선 모니터링 지표로 둡니다. 나중에 `partial_rollout=True` 확장에서 이 span이 실제로 문제를 만들면 그때 내부 drop policy를 추가합니다.
+
+7단계 구현 결과는 아래와 같습니다.
+
+- [hpt_training.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_training.py:12)를 추가했습니다. 여기에는 HPT batch 판별, rollout-time logprob anchor 적용, branch-aware staleness filtering helper가 있습니다.
+- [ray_trainer.py](/NHNHOME/OSWorld/verl/experimental/separation/ray_trainer.py:678)의 `_fit_compute_log_prob()`는 HPT batch이고 `async_hpt.rl_old_logprob_source=rollout`이면 old-policy forward를 호출하지 않고 `old_log_probs = rollout_log_probs.clone()`으로 채웁니다. SFT row의 최종 reference는 이 값이 아니라 6단계 loss wrapper의 `log_prob.detach()`가 됩니다.
+- [rollout_corr_helper.py](/NHNHOME/OSWorld/verl/trainer/ppo/rollout_corr_helper.py:1006)는 `hpt_is_sft`가 있는 batch를 HPT-aware correction path로 보냅니다. RL row만 rejection/correction 대상이 되고, SFT row는 원래 `response_mask`를 유지하며 `rollout_is_weights=1`로 neutral 처리됩니다.
+- [detach_utils.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/detach_utils.py:388)의 `assemble_batch_from_rollout_samples()`는 HPT enabled일 때 `async_hpt.k_max`가 설정되어 있으면 RL sample만 staleness 기준으로 drop합니다. SFT sample은 version staleness에서 exempt되고, route metadata가 없거나 RL payload에 `max_global_steps`가 없으면 fail closed합니다.
+- [fully_async_trainer.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_trainer.py)는 trainer의 `current_param_version`을 assembly에 전달해 HPT staleness filter가 실제 learner version을 기준으로 동작하게 합니다.
+
+7단계 테스트는 [test_async_hpt_training.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_training.py:1)에 추가했습니다. 테스트는 `SeparateRayPPOTrainer._fit_compute_log_prob()`가 old-policy forward 없이 rollout logprob anchor를 쓰는지, 실제 `compute_rollout_correction_and_add_to_batch()`가 SFT row를 rejection에서 제외하는지, `filter_hpt_stale_rollout_samples()`가 stale RL만 drop하고 SFT를 유지하는지 검증합니다.
+
+**8단계: unified prompt-level HPT parquet 지원**
+
+현재 HPT launcher와 구현은 논리적으로 두 입력을 기대합니다.
+
+```text
+RL prompt parquet:
+  prompt_uid + prompt + 기존 RLHFDataset columns
+
+tau* parquet:
+  prompt_uid + messages
+```
+
+8단계에서는 이를 하나의 parquet로 합칩니다. 단, row를 두 종류로 섞지 않습니다. row grain은 계속 prompt 1개입니다.
+
+```text
+unified HPT parquet row:
+  prompt_uid       # required, unique source id
+  prompt           # required, RL rollout initial prompt
+  tau_messages     # optional/nullable, tau* transcript
+  data_source
+  ability
+  reward_model
+  agent_name
+  extra_info
+```
+
+이 방식이 중요한 이유는 RL dataloader가 parquet row를 prompt sample로 해석하기 때문입니다. 같은 parquet 안에 tau-only row를 별도 row type으로 섞으면, RLHFDataset이 tau row를 rollout prompt로 읽을 수 있습니다. 따라서 `tau_messages`는 별도 row가 아니라 같은 prompt row의 optional column이어야 합니다.
+
+`tau_messages` fallback 계약은 아래처럼 둡니다.
+
+```text
+tau_messages present and valid:
+  HptTauStore[prompt_uid] = HptSftPayload(prompt_uid, tau_messages)
+
+tau_messages missing/null/empty:
+  HptTauStore에는 등록하지 않음
+  HptRolloutGate가 SFT route를 선택해도 tau_store.get(prompt_uid) is None
+  fail_on_missing_tau=false이면 warning/metric 후 generated RL route로 fallback
+  fail_on_missing_tau=true이면 fail closed
+```
+
+즉 optional `tau_messages`는 조용히 SFT로 처리되는 값이 아닙니다. 없으면 명시적인 missing tau로 취급하고, 기존 `hpt/missing_tau_count`와 콘솔 로그를 통해 보이게 합니다.
+
+추가 구현 지점은 아래입니다.
+
+1. `AsyncHptConfig`에 `tau_messages_key: str = "tau_messages"`를 추가합니다. 기존 `tau_dataset_path`는 유지하되, unified parquet에서는 이 값이 RL train parquet와 같은 파일을 가리킬 수 있습니다.
+2. `HptTauStore.from_parquet(path, messages_key)`가 `messages_key` column을 읽도록 확장합니다. 기존 `messages` column도 backward-compatible fallback으로 허용할지, 아니면 8단계부터 `tau_messages`만 허용할지는 테스트에서 명확히 고정합니다. 현재 방향은 launcher와 문서 일관성을 위해 `tau_messages`를 기본으로 하고, legacy `messages`는 명시적으로 override할 때만 허용하는 것입니다.
+3. `tau_messages`가 null, `None`, empty list이면 해당 row를 store에 등록하지 않습니다. 중복 `prompt_uid`는 계속 fail closed입니다. 단, 같은 `prompt_uid`가 여러 row에 있고 한쪽만 null인 식의 ambiguous row도 fail closed가 맞습니다.
+4. RL parquet에는 top-level `prompt_uid`가 필수입니다. `RLHFDataset.__getitem__()`은 extra column을 그대로 보존하므로, collate 후 `DataProto.non_tensor_batch["prompt_uid"]`로 gate까지 전달됩니다. 이 경로를 통합 테스트로 고정합니다.
+5. HPT launcher를 `WEBGYM_HPT_DATASET_DIR` 중심으로 정리합니다. 기본은 아래처럼 한 directory/한 train parquet를 바라보게 합니다.
+
+```bash
+WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt}"
+
+"data.train_files=['${WEBGYM_HPT_DATASET_DIR}/train.parquet']"
+"data.val_files=['${WEBGYM_HPT_DATASET_DIR}/val.parquet']"
+"async_hpt.tau_dataset_path=${WEBGYM_HPT_DATASET_DIR}/train.parquet"
+async_hpt.tau_messages_key=tau_messages
+```
+
+6. dataset builder 쪽에는 HPT용 출력 profile을 추가합니다. 기존 `data/webgym_rl/train.parquet`를 직접 덮어쓰기보다, `data/webgym_hpt/train.parquet`처럼 별도 output directory를 두어 일반 RL launcher와 HPT launcher가 실수로 같은 dataset contract를 공유하지 않게 합니다.
+7. 테스트는 단순 column existence가 아니라 실제 경로를 탑니다. unified parquet를 fixture로 만들고, `RLHFDataset -> collate_fn -> prepare_single_generation_data -> HptRolloutGate -> HptTauStore`가 같은 `prompt_uid`를 공유하는지 확인합니다. `tau_messages=None`인 prompt가 SFT route에서 missing tau fallback으로 RL route가 되는지도 확인합니다.
+
+이 단계가 끝나면 launcher 기본 데이터 계약은 아래처럼 단순해집니다.
+
+```text
+HPT run input:
+  one prompt-level parquet with prompt_uid and optional tau_messages
+
+HPT runtime behavior:
+  prompt_uid exists for every row
+  tau_messages coverage can be partial
+  missing tau coverage is visible but does not abort by default
+```
+
+**9단계: monitoring 추가**
+
+기존 metrics 흐름에 아래만 추가합니다. 단, 역할을 겹치게 만들지 않습니다. trainer-side monitoring은 assembled HPT `DataProto`의 route composition만 계산하고, actor loss 품질 지표는 loss 경로가 이미 내보내는 값을 사용합니다.
+
+- `hpt/offline_data_ratio`
+- `hpt/p_success_zero_ratio`
+- `hpt/num_sft`
+- `hpt/num_rl_groups`
+- `hpt/missing_tau_count`
+- `hpt/rl_stale_dropped`
+- `hpt/sft_nll`
+- `hpt/b_eff`
+
+구현 완료 사항:
+
+- `collect_hpt_batch_monitoring_metrics()`를 추가해 `hpt_group_uid` 기준 prompt/group grain으로 `hpt/offline_data_ratio`, `hpt/p_success_zero_ratio`, `hpt/num_sft`, `hpt/num_rl_groups`, `hpt/missing_tau_count`를 계산합니다. RL group은 여러 rollout row를 가질 수 있고 SFT는 singleton row이므로 row grain 비율을 쓰지 않습니다.
+- `FullyAsyncTrainer._collect_metrics_from_samples()`에서 위 route composition metrics를 기존 metrics dict에 추가합니다.
+- branch-aware staleness filter가 `DataProto.meta_info`에 넣은 `hpt/rl_stale_dropped`만 trainer metrics로 surface합니다.
+- `hpt/sft_nll`과 `hpt/b_eff`는 `losses.py`의 HPT actor loss wrapper가 이미 기록합니다. trainer-side monitoring에서 중복 계산하지 않습니다.
+- padding row는 `hpt_seq_weight=0`이면 monitoring denominator에서 제외합니다. padding metadata가 원본 row를 반복해도 offline ratio나 zero-success ratio를 왜곡하지 않아야 합니다.
+
+SFT NLL은 actor loss 값 자체가 아니라 별도로 읽어야 합니다. HPT SFT loss는 detach 구조 때문에 aggregate loss만 보면 학습 상태를 읽기 어렵습니다.
+
+**구현 순서**
+
+1. 완료: `async_hpt.enabled` config와 no-op validation plumbing 추가
+2. 완료: WebOSWorld HPT v1 launcher draft 추가. 단, 실제 runnable 검증은 gate/assembler/loss 구현 이후 수행
+3. 완료: `τ*` payload/store와 `HptSftPayload -> AgentLoopOutput` adapter 구현
+4. 완료: HPT route metadata와 `RolloutSample.hpt_route` optional field 추가
+5. 완료: `HptRolloutGate` 구현 및 queue put 전 rollouter hook 추가
+6. 완료: `HptBatchAssembler`와 HPT schema normalizer 구현
+7. 완료: assembly에서 `HptBatchAssembler`를 호출해 RL/SFT mixed batch schema 통일
+8. 완료: SFT singleton GRPO advantage 재사용 검증
+9. 완료: `losses.py` field selection 확장
+10. 완료: HPT actor-loss wrapper 구현
+11. 완료: HPT-aware rollout correction/rejection 분기 추가
+12. 완료: branch-aware rollout logprob anchor와 staleness 처리 추가
+13. 완료: 최소 HPT monitoring 추가
+14. 다음: unified prompt-level HPT parquet 지원
+15. 다음: 장기 RL run 안정성 검증
+
+이 순서가 좋은 이유는 앞 단계가 뒤 단계의 입력 계약을 고정하기 때문입니다. 특히 `τ*` materialized row와 mixed batch schema가 먼저 안정되어야 loss를 제대로 만들 수 있습니다.
+
+현재 1~7단계 통합 검증 명령은 아래입니다.
+
+```bash
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py \
+  tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py \
+  tests/experimental/fully_async_policy/test_async_hpt_gate.py \
+  tests/experimental/fully_async_policy/test_async_hpt_assembler.py \
+  tests/experimental/fully_async_policy/test_async_hpt_integration.py \
+  tests/experimental/fully_async_policy/test_async_hpt_advantage.py \
+  tests/experimental/fully_async_policy/test_async_hpt_loss.py \
+  tests/experimental/fully_async_policy/test_async_hpt_training.py \
+  tests/experimental/fully_async_policy/test_async_hpt_gpu_ray_smoke.py -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/trainer/ppo/test_rollout_corr_integration.py -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m py_compile \
+  verl/experimental/fully_async_policy/hpt_config.py \
+  verl/experimental/fully_async_policy/hpt_payload.py \
+  verl/experimental/fully_async_policy/hpt_gate.py \
+  verl/experimental/fully_async_policy/hpt_assembler.py \
+  verl/experimental/fully_async_policy/hpt_training.py \
+  verl/experimental/fully_async_policy/detach_utils.py \
+  verl/experimental/fully_async_policy/fully_async_rollouter.py \
+  verl/experimental/fully_async_policy/fully_async_trainer.py \
+  verl/experimental/separation/ray_trainer.py \
+  verl/trainer/ppo/core_algos.py \
+  verl/trainer/ppo/rollout_corr_helper.py \
+  verl/workers/utils/losses.py
+
+bash -n WebOSWorld/run_qwen35_webgym_fully_async_hpt_tool_veomni.sh
+```
+
+`test_async_hpt_gpu_ray_smoke.py`는 실제 local Ray를 띄우고 CUDA device 위의 Ray actor 안에서 `DataProto -> ppo_loss -> backward -> torch.cuda.synchronize()`를 수행합니다. 전체 모델을 올리는 긴 RL run은 아니지만, HPT loss-visible tensor, Ray worker boundary, CUDA tensor/device, backward gradient까지 한 번에 검증하는 비싼 RL run 전 smoke gate입니다.
+
+가장 중요한 설계 선택은 **SFT를 별도 trainer로 보내지 않는 것**, **queue를 바꾸지 않는 것**, **기존 `DataProto`/`response_mask`/`AgentLoopOutput` 재료를 재사용하는 것**입니다. 이 방향이면 코드베이스의 fully async 기조를 유지하면서 HPT만 필요한 곳에 들어갑니다.
+
+구현 중 가장 먼저 고정해야 할 계약은 “actor에 도달하는 RL row와 SFT row가 완전히 같은 `DataProto` schema를 가진다”입니다. 이 계약이 안정되면 gate, advantage, loss는 상대적으로 좁은 변경으로 얹을 수 있습니다.
