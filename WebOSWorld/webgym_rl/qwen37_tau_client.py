@@ -1,0 +1,288 @@
+"""Small Qwen3.7-Max client helpers for WebOSWorld tau* collection."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+from typing import Any, Mapping
+
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+DEFAULT_QWEN37_BASE_URL = "https://ws-u5nflb1ueww7lqaw.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+DEFAULT_QWEN37_MODEL = "qwen3.7-max-2026-06-08"
+CANONICAL_DASHSCOPE_ENV = "DASHSCOPE_API_KEY"
+WORKSPACE_DASHSCAPE_ENV = "DASHSCAPE_API_KEY"
+
+
+def _read_env_file(env_file: str | os.PathLike[str] | None) -> dict[str, str]:
+    if env_file is None:
+        return {}
+    path = Path(env_file).expanduser()
+    if not path.exists():
+        return {}
+
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'").strip('"')
+        if key:
+            values[key] = value
+    return values
+
+
+def load_dashscope_api_key(
+    *,
+    env_file: str | os.PathLike[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Load the DashScope key without touching OPENAI_API_KEY."""
+
+    env = os.environ if environ is None else environ
+    env_file_values = _read_env_file(env_file)
+    for source in (env, env_file_values):
+        for key_name in (CANONICAL_DASHSCOPE_ENV, WORKSPACE_DASHSCAPE_ENV):
+            value = source.get(key_name)
+            if value:
+                return str(value).strip()
+    raise RuntimeError(
+        f"Missing DashScope API key. Set {CANONICAL_DASHSCOPE_ENV} or {WORKSPACE_DASHSCAPE_ENV}."
+    )
+
+
+def make_chat_completion_extra_body(
+    *,
+    enable_thinking: bool = True,
+    preserve_thinking: bool = True,
+) -> dict[str, bool]:
+    return {
+        "enable_thinking": bool(enable_thinking),
+        "preserve_thinking": bool(preserve_thinking),
+    }
+
+
+def _get_field(value: Any, name: str, default: Any = None) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+class Qwen37ToolCall(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = "function"
+    function: dict[str, Any]
+
+    @field_validator("type")
+    @classmethod
+    def _require_function_type(cls, value: str) -> str:
+        if value != "function":
+            raise ValueError(f"Only function tool calls are supported, got {value!r}")
+        return value
+
+    @field_validator("function")
+    @classmethod
+    def _validate_function(cls, value: dict[str, Any]) -> dict[str, Any]:
+        name = value.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Tool call function.name must be a non-empty string")
+        arguments = value.get("arguments")
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool call function.arguments must be a dict after normalization")
+        return {"name": name.strip(), "arguments": arguments}
+
+
+class Qwen37AssistantMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: str = "assistant"
+    content: str = ""
+    reasoning_content: str | None = None
+    tool_calls: list[Qwen37ToolCall] | None = None
+
+    @field_validator("role")
+    @classmethod
+    def _require_assistant_role(cls, value: str) -> str:
+        if value != "assistant":
+            raise ValueError(f"Expected assistant message, got role={value!r}")
+        return value
+
+    @model_validator(mode="after")
+    def _drop_empty_optional_fields(self) -> Qwen37AssistantMessage:
+        if self.reasoning_content == "":
+            self.reasoning_content = None
+        if self.tool_calls == []:
+            self.tool_calls = None
+        return self
+
+
+def normalize_openai_tool_call(tool_call: Any) -> dict[str, Any]:
+    call_type = _get_field(tool_call, "type", "function") or "function"
+    function = _get_field(tool_call, "function")
+    if function is None:
+        raise ValueError("OpenAI tool call is missing function")
+
+    name = _get_field(function, "name")
+    raw_arguments = _get_field(function, "arguments", {})
+    if isinstance(raw_arguments, str):
+        try:
+            arguments = json.loads(raw_arguments) if raw_arguments.strip() else {}
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON tool-call arguments for {name!r}: {exc}") from exc
+    elif isinstance(raw_arguments, Mapping):
+        arguments = dict(raw_arguments)
+    else:
+        raise ValueError(
+            f"Tool-call arguments for {name!r} must be JSON string or dict, got {type(raw_arguments).__name__}"
+        )
+
+    return Qwen37ToolCall.model_validate(
+        {
+            "type": call_type,
+            "function": {
+                "name": name,
+                "arguments": arguments,
+            },
+        }
+    ).model_dump(exclude_none=True)
+
+
+def assistant_message_from_openai_message(message: Any) -> dict[str, Any]:
+    tool_calls = _get_field(message, "tool_calls") or []
+    normalized_tool_calls = [normalize_openai_tool_call(tool_call) for tool_call in tool_calls]
+    assistant = Qwen37AssistantMessage.model_validate(
+        {
+            "role": _get_field(message, "role", "assistant"),
+            "content": _get_field(message, "content") or "",
+            "reasoning_content": _get_field(message, "reasoning_content"),
+            "tool_calls": normalized_tool_calls or None,
+        }
+    )
+    return assistant.model_dump(exclude_none=True)
+
+
+class Qwen37TauClient:
+    """Thin OpenAI-compatible client wrapper for Qwen3.7 tau* collection."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str = DEFAULT_QWEN37_BASE_URL,
+        model: str = DEFAULT_QWEN37_MODEL,
+        timeout: float = 120.0,
+    ):
+        from openai import OpenAI
+
+        self.model = model
+        self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+
+    def complete(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 512,
+    ) -> tuple[dict[str, Any], Any]:
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_body=make_chat_completion_extra_body(),
+        )
+        message = response.choices[0].message
+        return assistant_message_from_openai_message(message), response
+
+
+def _click_tool_schema() -> dict[str, Any]:
+    return {
+        "type": "function",
+        "function": {
+            "name": "CLICK",
+            "description": "Click at a coordinate in the 1000x1000 coordinate system.",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "coordinate": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 0, "maximum": 999},
+                        "minItems": 2,
+                        "maxItems": 2,
+                    }
+                },
+                "required": ["coordinate"],
+            },
+        },
+    }
+
+
+def _smoke_messages(mode: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    if mode == "tool":
+        return (
+            [
+                {"role": "system", "content": "Use exactly one tool call when an action is required."},
+                {
+                    "role": "user",
+                    "content": "A settings icon is centered at coordinate [123, 456]. Click it.",
+                },
+            ],
+            [_click_tool_schema()],
+        )
+    return (
+        [
+            {"role": "system", "content": "Answer briefly, but keep thinking enabled."},
+            {"role": "user", "content": "Say the word ready."},
+        ],
+        None,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Smoke-test Qwen3.7-Max tau* API contract.")
+    parser.add_argument("--env-file", default="/NHNHOME/OSWorld/.env")
+    parser.add_argument("--base-url", default=DEFAULT_QWEN37_BASE_URL)
+    parser.add_argument("--model", default=DEFAULT_QWEN37_MODEL)
+    parser.add_argument("--mode", choices=["text", "tool"], default="tool")
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--temperature", type=float, default=0.2)
+    args = parser.parse_args()
+
+    api_key = load_dashscope_api_key(env_file=args.env_file)
+    client = Qwen37TauClient(api_key=api_key, base_url=args.base_url, model=args.model)
+    messages, tools = _smoke_messages(args.mode)
+    assistant, response = client.complete(
+        messages=messages,
+        tools=tools,
+        temperature=args.temperature,
+        max_tokens=args.max_tokens,
+    )
+    usage = getattr(response, "usage", None)
+    print(
+        json.dumps(
+            {
+                "model": getattr(response, "model", args.model),
+                "mode": args.mode,
+                "has_reasoning_content": bool(assistant.get("reasoning_content")),
+                "reasoning_content_len": len(assistant.get("reasoning_content") or ""),
+                "content_len": len(assistant.get("content") or ""),
+                "tool_calls_len": len(assistant.get("tool_calls") or []),
+                "finish_reason": getattr(response.choices[0], "finish_reason", None),
+                "usage": usage.model_dump() if hasattr(usage, "model_dump") else None,
+            },
+            ensure_ascii=True,
+            sort_keys=True,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
