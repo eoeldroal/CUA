@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,7 @@ import pytest
 import ray
 import torch
 from omegaconf import OmegaConf
+from torch.utils.data import DataLoader
 
 from verl import DataProto
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput, DeferredAgentLoopOutputs
@@ -17,9 +19,11 @@ from verl.experimental.fully_async_policy.fully_async_rollouter import FullyAsyn
 from verl.experimental.fully_async_policy.fully_async_trainer import FullyAsyncTrainer
 from verl.experimental.fully_async_policy.hpt_gate import build_hpt_rollout_gate
 from verl.experimental.fully_async_policy.hpt_payload import HptSftPayload
+from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 
 _RollouterImpl = FullyAsyncRollouter.__ray_actor_class__
 _TrainerImpl = FullyAsyncTrainer.__ray_actor_class__
+_QWEN37_SMOKE_TRAIN_PARQUET = Path("data/webgym_hpt_smoke_qwen37_tau_3row/train.parquet")
 
 
 class _TinyChatTokenizer:
@@ -227,6 +231,32 @@ def _source_sample(prompt_uid: str, sample_id: str, config) -> RolloutSample:
     return RolloutSample(full_batch=full_batch, sample_id=sample_id, epoch=0, rollout_status={})
 
 
+def _source_samples_from_parquet(parquet_path: Path, config) -> list[RolloutSample]:
+    dataset = RLHFDataset(
+        data_files=str(parquet_path),
+        tokenizer=_TinyChatTokenizer(),
+        config=OmegaConf.create(
+            {
+                "prompt_key": "prompt",
+                "max_prompt_length": 4096,
+                "filter_overlong_prompts": False,
+            }
+        ),
+    )
+    samples: list[RolloutSample] = []
+    for batch_dict in DataLoader(dataset, batch_size=1, shuffle=False, collate_fn=collate_fn):
+        prompt_uid = str(batch_dict["prompt_uid"][0])
+        samples.append(
+            RolloutSample(
+                full_batch=prepare_single_generation_data(batch_dict, config),
+                sample_id=prompt_uid.replace(":", "_"),
+                epoch=0,
+                rollout_status={},
+            )
+        )
+    return samples
+
+
 def _generated_dataproto(
     *,
     scores: list[float],
@@ -292,7 +322,9 @@ def _generated_deferred(scores: list[float], *, min_step: int, max_step: int) ->
     return DeferredAgentLoopOutputs(
         raw_outputs=raw_outputs,
         input_non_tensor_batch={
-            "raw_prompt": _object_array([[{"role": "user", "content": f"deferred-{idx}"}] for idx in range(len(scores))]),
+            "raw_prompt": _object_array(
+                [[{"role": "user", "content": f"deferred-{idx}"}] for idx in range(len(scores))]
+            ),
             "index": np.array([idx for idx in range(len(scores))], dtype=object),
         },
         validate=False,
@@ -463,3 +495,76 @@ async def test_hpt_integration_materializes_deferred_rl_payload_with_sft_payload
     assert batch.batch["rm_scores"][:4].sum(dim=-1).tolist() == pytest.approx([0.2, 0.3, 0.4, 0.5])
     assert batch.non_tensor_batch["min_global_steps"].tolist() == [20, 20, 20, 20, 0]
     assert batch.non_tensor_batch["max_global_steps"].tolist() == [22, 22, 22, 22, 0]
+
+
+@pytest.mark.asyncio
+async def test_qwen37_three_row_smoke_parquet_replays_through_hpt_offline_path():
+    if not _QWEN37_SMOKE_TRAIN_PARQUET.exists():
+        pytest.skip(f"Qwen3.7 tau smoke parquet not found: {_QWEN37_SMOKE_TRAIN_PARQUET}")
+
+    config = _config(str(_QWEN37_SMOKE_TRAIN_PARQUET), gamma=1.0, beta=1.0)
+    config.actor_rollout_ref.rollout.prompt_length = 4096
+    config.actor_rollout_ref.rollout.response_length = 2048
+    source_samples = _source_samples_from_parquet(_QWEN37_SMOKE_TRAIN_PARQUET, config)
+
+    assert [sample.full_batch.non_tensor_batch["prompt_uid"][0] for sample in source_samples] == [
+        "tau_smoke_spreadsheet_bold_header_1_2",
+        "tau_smoke_spreadsheet_calculate_product_prices_1_2",
+        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
+    ]
+    assert all(len(sample.full_batch) == 4 for sample in source_samples)
+
+    queue_client = _PickledQueueClient()
+    generated_by_prompt_uid = {
+        sample.full_batch.non_tensor_batch["prompt_uid"][0]: _generated_dataproto(
+            scores=[0.0, 0.0, 0.0, 0.0],
+            min_step=30 + idx,
+            max_step=30 + idx,
+        )
+        for idx, sample in enumerate(source_samples)
+    }
+    rollouter = _make_rollouter(config, generated_by_prompt_uid, queue_client)
+
+    for sample in source_samples:
+        await rollouter._process_single_sample_streaming(sample)
+
+    assert rollouter.hpt_rollout_gate.statistics() == {
+        "hpt/num_sft_routed": 2,
+        "hpt/num_rl_routed": 1,
+        "hpt/missing_tau_count": 1,
+    }
+
+    queued_samples = [ray.cloudpickle.loads(payload) for payload in queue_client.payloads]
+    assert [sample.hpt_route.is_sft for sample in queued_samples] == [True, True, False]
+    assert [sample.hpt_route.missing_tau for sample in queued_samples] == [False, False, True]
+    assert all(isinstance(sample.full_batch, HptSftPayload) for sample in queued_samples[:2])
+    assert isinstance(queued_samples[2].full_batch, DataProto)
+
+    queue_client.read_index = 0
+    batch = await _trainer_get_batch(config, _TinyChatTokenizer(), queue_client, required_samples=3)
+
+    batch.check_consistency()
+    assert len(batch) == 6
+    assert batch.batch["hpt_is_sft"].tolist() == [True, True, False, False, False, False]
+    assert batch.non_tensor_batch["prompt_uid"].tolist() == [
+        "tau_smoke_spreadsheet_bold_header_1_2",
+        "tau_smoke_spreadsheet_calculate_product_prices_1_2",
+        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
+    ]
+    assert batch.non_tensor_batch["hpt_missing_tau"].tolist() == [False, False, True, True, True, True]
+    assert batch.non_tensor_batch["uid"].tolist() == [
+        "sft_uid_tau_smoke_spreadsheet_bold_header_1_2",
+        "sft_uid_tau_smoke_spreadsheet_calculate_product_prices_1_2",
+        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
+        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
+        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
+        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
+    ]
+    assert batch.batch["hpt_seq_weight"].tolist() == pytest.approx([1.0, 1.0, 0.25, 0.25, 0.25, 0.25])
+    assert batch.batch["hpt_loss_denominator"].tolist() == pytest.approx([3.0] * 6)
+    assert torch.count_nonzero(batch.batch["rollout_log_probs"][:2]).item() == 0
+    assert batch.batch["rm_scores"][:2].sum(dim=-1).tolist() == pytest.approx([1.0, 1.0])
+    assert batch.batch["rm_scores"][2:].sum(dim=-1).tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4])
