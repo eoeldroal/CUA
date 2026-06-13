@@ -31,7 +31,6 @@ from verl.utils.torch_functional import masked_mean, masked_sum
 from verl.workers.config import ActorConfig, CriticConfig
 from verl.workers.utils.padding import no_padding_2_padding
 
-
 _HPT_LOSS_FIELDS = ("hpt_is_sft", "hpt_seq_weight", "hpt_length_divisor", "hpt_loss_denominator")
 
 
@@ -112,12 +111,27 @@ def _compute_hpt_prompt_equal_policy_loss(
     response_mask_float = response_mask.to(dtype=token_losses.dtype)
     seq_losses = (token_losses * response_mask_float).sum(dim=-1) / hpt_length_divisor
     dp_size = _as_float(config.global_batch_info.get("dp_size", 1))
-    pg_loss = (hpt_seq_weight * seq_losses).sum() / denominator * dp_size
+    weighted_seq_losses = hpt_seq_weight * seq_losses
+    sft_loss_component = weighted_seq_losses.masked_select(hpt_is_sft).sum() / denominator * dp_size
+    rl_loss_component = weighted_seq_losses.masked_select(~hpt_is_sft).sum() / denominator * dp_size
+    pg_loss = sft_loss_component + rl_loss_component
 
     metrics = Metric.from_dict(pg_metrics, aggregation=AggregationType.MEAN)
     metrics["hpt/b_eff"] = Metric(value=denominator.detach(), aggregation=AggregationType.MEAN)
+    metrics["hpt/sft_loss_component"] = Metric(
+        value=sft_loss_component.detach(),
+        aggregation=AggregationType.SUM,
+    )
+    metrics["hpt/rl_loss_component"] = Metric(
+        value=rl_loss_component.detach(),
+        aggregation=AggregationType.SUM,
+    )
 
     sft_response_mask = sft_mask & response_mask
+    metrics["hpt/sft_response_token_count"] = Metric(
+        value=sft_response_mask.to(dtype=torch.float32).sum().detach(),
+        aggregation=AggregationType.SUM,
+    )
     if sft_response_mask.any():
         sft_nll = masked_sum(-log_prob, sft_response_mask) / sft_response_mask.sum().clamp_min(1)
     else:

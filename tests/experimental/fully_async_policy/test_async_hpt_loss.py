@@ -102,12 +102,15 @@ def test_hpt_ppo_loss_uses_prompt_equal_sequence_weights_for_mixed_rows():
         }
     )
 
-    loss, _metrics = ppo_loss(_actor_config(), _model_output_from_response_log_probs(log_prob), data)
+    loss, metrics = ppo_loss(_actor_config(), _model_output_from_response_log_probs(log_prob), data)
     loss.backward()
 
     torch.testing.assert_close(loss.detach(), torch.tensor(-1.2))
     expected_grad = torch.tensor([[-0.2, -0.2], [-0.4, -0.4]], dtype=torch.float32)
     torch.testing.assert_close(log_prob.grad, expected_grad)
+    assert metrics["hpt/rl_loss_component"].aggregate() == pytest.approx(-0.4)
+    assert metrics["hpt/sft_loss_component"].aggregate() == pytest.approx(-0.8)
+    assert metrics["hpt/sft_response_token_count"].aggregate() == pytest.approx(2.0)
 
 
 def test_hpt_ppo_loss_fails_closed_for_unsupported_base_loss_mode():
