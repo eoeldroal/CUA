@@ -84,6 +84,10 @@ Write clean, direct, debuggable code. "Clean" here means responsibilities are
 obvious, modification points are easy to find, and abstractions exist because
 they remove real complexity.
 
+- Stay inside the user's requested scope. Do not edit files, change launcher
+  arguments, create wrapper scripts, start or stop processes, clean artifacts,
+  or run expensive commands unless the user explicitly asked for that action or
+  approved it after a clear proposal.
 - Prefer small classes/functions with one clear responsibility over broad
   helpers that quietly do routing, schema repair, and loss preparation together.
 - Add a new abstraction only when its responsibility can be described in one
@@ -171,6 +175,11 @@ The HPT launcher is a readable v1 profile, not an implementation substitute.
 Keep comments near HPT-specific or intentionally changed settings. If a value is
 unchanged from the plain RL launcher but HPT relies on it as an invariant, say so
 explicitly instead of presenting it as a new HPT override.
+
+Do not change runtime-shaping launcher arguments opportunistically. Smoke or
+debug launchers must inherit the real RL/HPT launcher structure by default; only
+test-target values such as model path, dataset path, run length, logging
+namespace, or output directory may differ without separate approval.
 
 Before changing launcher behavior, compare against the plain fully async RL
 launcher and decide whether the difference is:
