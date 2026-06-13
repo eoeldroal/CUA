@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,6 @@ from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopO
 from verl.utils.chat_template import apply_chat_template
 from verl.utils.py_functional import convert_nested_value_to_list_recursive
 from verl.utils.tokenizer import normalize_token_ids
-
 
 _ALLOWED_TAU_MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
@@ -80,12 +80,13 @@ class HptTauStore:
 
         duplicate_mask = dataframe["prompt_uid"].duplicated(keep=False)
         if duplicate_mask.any():
-            duplicate_list = ", ".join(sorted(str(value) for value in dataframe.loc[duplicate_mask, "prompt_uid"].unique()))
+            duplicate_values = dataframe.loc[duplicate_mask, "prompt_uid"].unique()
+            duplicate_list = ", ".join(sorted(str(value) for value in duplicate_values))
             raise ValueError(f"Duplicate tau* prompt_uid values found: {duplicate_list}")
 
         payloads: dict[str, HptSftPayload] = {}
         for row in dataframe[["prompt_uid", messages_key]].to_dict(orient="records"):
-            messages = row[messages_key]
+            messages = _decode_tau_messages(row[messages_key], prompt_uid=str(row["prompt_uid"]))
             if _is_missing_tau_messages(messages):
                 continue
             payload = HptSftPayload.model_validate({"prompt_uid": row["prompt_uid"], "messages": messages})
@@ -109,6 +110,8 @@ class HptTauStore:
 def _is_missing_tau_messages(value: Any) -> bool:
     if value is None:
         return True
+    if isinstance(value, str) and not value.strip():
+        return True
     if isinstance(value, float) and math.isnan(value):
         return True
     if isinstance(value, list | tuple) and len(value) == 0:
@@ -123,6 +126,25 @@ def _is_missing_tau_messages(value: Any) -> bool:
         return False
 
 
+def _decode_tau_messages(value: Any, *, prompt_uid: str) -> Any:
+    if not isinstance(value, str):
+        return value
+    if not value.strip():
+        return value
+
+    try:
+        decoded = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON tau* messages for prompt_uid={prompt_uid!r}: {exc.msg}") from exc
+
+    if not isinstance(decoded, list):
+        raise ValueError(
+            "JSON tau* messages must decode to a list of message dicts "
+            f"for prompt_uid={prompt_uid!r}, got {type(decoded).__name__}."
+        )
+    return decoded
+
+
 class HptTauToAgentLoopOutputAdapter:
     """Convert a validated tau* transcript into the existing AgentLoopOutput contract."""
 
@@ -130,10 +152,12 @@ class HptTauToAgentLoopOutputAdapter:
         self,
         tokenizer,
         *,
+        processor=None,
         tools: list[dict[str, Any]] | None = None,
         apply_chat_template_kwargs: dict[str, Any] | None = None,
     ):
         self.tokenizer = tokenizer
+        self.processor = processor
         self.tools = tools
         self.apply_chat_template_kwargs = dict(apply_chat_template_kwargs or {})
 
@@ -143,13 +167,14 @@ class HptTauToAgentLoopOutputAdapter:
         if first_assistant_idx <= 0:
             raise ValueError("tau* messages must contain context before the first assistant target")
 
-        prompt_messages = messages[:first_assistant_idx]
-        prompt_ids = self._tokenize(prompt_messages, add_generation_prompt=True)
         running_ids = self._tokenize(messages[: first_assistant_idx + 1], add_generation_prompt=False)
-        if running_ids[: len(prompt_ids)] != prompt_ids:
-            raise ValueError("tau* assistant target does not share the tokenized prompt prefix")
+        prompt_ids, first_response_ids = self._split_assistant_target(
+            messages,
+            first_assistant_idx,
+            current_ids=running_ids,
+        )
 
-        response_ids = running_ids[len(prompt_ids) :]
+        response_ids = list(first_response_ids)
         response_mask = [1] * len(response_ids)
 
         for message_index in range(first_assistant_idx + 1, len(messages)):
@@ -160,6 +185,8 @@ class HptTauToAgentLoopOutputAdapter:
             response_ids.extend(segment)
             response_mask.extend(self._response_mask_for_segment(messages, message_index, segment))
             running_ids = next_running_ids
+
+        self._validate_reconstructed_template(messages, prompt_ids, response_ids, response_mask)
 
         if len(response_ids) != len(response_mask):
             raise ValueError(
@@ -189,6 +216,37 @@ class HptTauToAgentLoopOutputAdapter:
         raise ValueError("tau* messages must contain at least one assistant message")
 
     def _tokenize(self, messages: list[dict[str, Any]], *, add_generation_prompt: bool) -> list[int]:
+        if self.processor is not None:
+            raw_prompt = apply_chat_template(
+                self.processor,
+                messages,
+                tools=self.tools,
+                add_generation_prompt=add_generation_prompt,
+                tokenize=False,
+                **self.apply_chat_template_kwargs,
+            )
+            multi_modal_data = self._extract_multi_modal_data(messages)
+            images = multi_modal_data.get("images")
+            videos = multi_modal_data.get("videos")
+            if images is not None and len(images) == 0:
+                images = None
+            if videos is not None and len(videos) == 0:
+                videos = None
+            if videos is not None:
+                videos, video_metadatas = zip(*videos, strict=False)
+                videos, video_metadatas = list(videos), list(video_metadatas)
+            else:
+                video_metadatas = None
+            model_inputs = self.processor(
+                text=[raw_prompt],
+                images=images,
+                videos=videos,
+                video_metadata=video_metadatas,
+                return_tensors="pt",
+                do_sample_frames=False,
+            )
+            return [int(token_id) for token_id in normalize_token_ids(model_inputs["input_ids"])]
+
         tokenized = apply_chat_template(
             self.tokenizer,
             messages,
@@ -208,18 +266,126 @@ class HptTauToAgentLoopOutputAdapter:
         if messages[message_index].get("role") != "assistant":
             return [0] * len(segment)
 
-        previous_messages = messages[:message_index]
-        previous_ids = self._tokenize(previous_messages, add_generation_prompt=False)
-        previous_with_generation = self._tokenize(previous_messages, add_generation_prompt=True)
-        if previous_with_generation[: len(previous_ids)] != previous_ids:
-            raise ValueError(f"tau* generation prompt is not prefix-stable at message index {message_index}")
-        generation_prompt_len = len(previous_with_generation) - len(previous_ids)
-        if generation_prompt_len > len(segment):
+        previous_ids = self._tokenize(messages[:message_index], add_generation_prompt=False)
+        current_ids = self._tokenize(messages[: message_index + 1], add_generation_prompt=False)
+        prompt_ids, _response_ids = self._split_assistant_target(
+            messages,
+            message_index,
+            current_ids=current_ids,
+            previous_ids=previous_ids,
+        )
+        context_len = len(prompt_ids) - len(previous_ids)
+        if context_len < 0 or context_len > len(segment):
             raise ValueError(
-                f"tau* assistant segment shorter than generation prompt at message index {message_index}: "
-                f"segment={len(segment)} generation_prompt={generation_prompt_len}"
+                f"tau* assistant segment has invalid context length at message index {message_index}: "
+                f"segment={len(segment)} context={context_len}"
             )
-        return [0] * generation_prompt_len + [1] * (len(segment) - generation_prompt_len)
+        return [0] * context_len + [1] * (len(segment) - context_len)
+
+    def _split_assistant_target(
+        self,
+        messages: list[dict[str, Any]],
+        message_index: int,
+        *,
+        current_ids: list[int],
+        previous_ids: list[int] | None = None,
+    ) -> tuple[list[int], list[int]]:
+        if messages[message_index].get("role") != "assistant":
+            raise ValueError(f"tau* split requested for non-assistant message index {message_index}")
+
+        previous_messages = messages[:message_index]
+        previous_ids = list(previous_ids) if previous_ids is not None else self._tokenize(
+            previous_messages,
+            add_generation_prompt=False,
+        )
+        if current_ids[: len(previous_ids)] != previous_ids:
+            raise ValueError(
+                f"tau* context tokenization is not prefix-stable before assistant target at message index "
+                f"{message_index}"
+            )
+
+        generation_prompt_ids = self._tokenize(previous_messages, add_generation_prompt=True)
+        if current_ids[: len(generation_prompt_ids)] == generation_prompt_ids and len(generation_prompt_ids) < len(
+            current_ids
+        ):
+            split_len = len(generation_prompt_ids)
+        else:
+            split_len = self._common_prefix_len(generation_prompt_ids, current_ids)
+            if (
+                split_len <= len(previous_ids)
+                or split_len >= len(current_ids)
+                or not self._is_safe_generation_prompt_boundary(
+                    generation_prompt_ids,
+                    previous_ids=previous_ids,
+                    split_len=split_len,
+                )
+            ):
+                raise ValueError(
+                    "Could not find a safe tau* assistant target split at message index "
+                    f"{message_index}: previous={len(previous_ids)} "
+                    f"generation_prompt={len(generation_prompt_ids)} current={len(current_ids)} "
+                    f"common={split_len}."
+                )
+
+        prompt_ids = current_ids[:split_len]
+        response_ids = current_ids[split_len:]
+        if not response_ids:
+            raise ValueError(f"tau* assistant target is empty at message index {message_index}")
+        return prompt_ids, response_ids
+
+    def _is_safe_generation_prompt_boundary(
+        self,
+        generation_prompt_ids: list[int],
+        *,
+        previous_ids: list[int],
+        split_len: int,
+    ) -> bool:
+        continuation = generation_prompt_ids[len(previous_ids) : split_len]
+        if not continuation:
+            return False
+        decoded = self._decode_ids(continuation)
+        if decoded is None:
+            return False
+        return decoded.endswith((" ", "\n", "\r", "\t", ">"))
+
+    def _decode_ids(self, token_ids: list[int]) -> str | None:
+        try:
+            return self.tokenizer.decode(token_ids, skip_special_tokens=False)
+        except TypeError:
+            try:
+                return self.tokenizer.decode(token_ids)
+            except Exception:
+                return None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _common_prefix_len(left: list[int], right: list[int]) -> int:
+        limit = min(len(left), len(right))
+        for index in range(limit):
+            if left[index] != right[index]:
+                return index
+        return limit
+
+    def _validate_reconstructed_template(
+        self,
+        messages: list[dict[str, Any]],
+        prompt_ids: list[int],
+        response_ids: list[int],
+        response_mask: list[int],
+    ) -> None:
+        full_ids = self._tokenize(messages, add_generation_prompt=False)
+        reconstructed_ids = prompt_ids + response_ids
+        if reconstructed_ids != full_ids:
+            raise ValueError(
+                "tau* adapter reconstructed token ids do not match the model chat template: "
+                f"full={len(full_ids)} reconstructed={len(reconstructed_ids)}."
+            )
+        if len(response_ids) != len(response_mask):
+            raise ValueError(
+                f"tau* adapter produced misaligned response_ids and response_mask: "
+                f"{len(response_ids)} != {len(response_mask)}"
+            )
 
     @staticmethod
     def _extract_multi_modal_data(messages: list[dict[str, Any]]) -> dict[str, list[Any]]:

@@ -9,6 +9,7 @@ from omegaconf import OmegaConf
 
 from verl import DataProto
 from verl.experimental.fully_async_policy.detach_utils import RolloutSample, assemble_batch_from_rollout_samples
+from verl.experimental.fully_async_policy.hpt_assembler import HptBatchAssembler
 from verl.experimental.fully_async_policy.hpt_gate import HptRouteMetadata
 from verl.experimental.fully_async_policy.hpt_payload import HptSftPayload
 from verl.trainer.ppo.core_algos import AdvantageEstimator
@@ -282,6 +283,14 @@ def test_hpt_assembly_materializes_sft_payload_and_adds_loss_visible_fields():
     supervised_positions = batch.batch["response_mask"][0].nonzero(as_tuple=True)[0]
     assert supervised_positions.numel() == 4
     assert batch.batch["rm_scores"][0, supervised_positions[-1]].item() == pytest.approx(0.7)
+
+
+def test_hpt_batch_assembler_passes_processor_to_tau_adapter():
+    processor = object()
+
+    assembler = HptBatchAssembler(config=_config(), tokenizer=_TinyChatTokenizer(), processor=processor)
+
+    assert assembler.adapter.processor is processor
 
 
 def test_hpt_assembly_mixes_rl_and_sft_with_common_schema_and_prompt_equal_denominator():

@@ -42,7 +42,7 @@ class HptBatchAssembler:
             raise ValueError("HptBatchAssembler requires async_hpt.enabled=true.")
         self.tokenizer = tokenizer
         self.processor = processor
-        self.adapter = HptTauToAgentLoopOutputAdapter(tokenizer=tokenizer)
+        self.adapter = HptTauToAgentLoopOutputAdapter(tokenizer=tokenizer, processor=processor)
         self._materializer: _HptAgentLoopMaterializer | None = None
 
     def materialize_rollout_sample(self, rollout_sample) -> DataProto:

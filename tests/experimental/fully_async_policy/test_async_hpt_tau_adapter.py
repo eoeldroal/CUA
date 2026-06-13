@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -7,12 +8,12 @@ import torch
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
+from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
 from verl.experimental.fully_async_policy.hpt_payload import (
     HptSftPayload,
     HptTauStore,
     HptTauToAgentLoopOutputAdapter,
 )
-from verl.experimental.agent_loop.agent_loop import AgentLoopWorker
 from verl.protocol import DataProto
 from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 
@@ -102,6 +103,150 @@ class _TinyChatTokenizer:
         return token_ids
 
 
+class _QwenReasoningToolTokenizer:
+    pad_token_id = 0
+    padding_side = "right"
+
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        tokenize=True,
+        add_generation_prompt=False,
+        tools=None,
+        return_dict=False,
+        **kwargs,
+    ):
+        del tools, kwargs
+        text = "".join(self._render_message(message) for message in messages)
+        if add_generation_prompt:
+            text += "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        token_ids = self._encode(text)
+        if return_dict:
+            return {
+                "input_ids": torch.tensor([token_ids], dtype=torch.long),
+                "attention_mask": torch.ones((1, len(token_ids)), dtype=torch.long),
+            }
+        return token_ids if tokenize else text
+
+    def pad(self, encoded, *, padding, max_length, return_tensors, return_attention_mask=True):
+        return _TinyChatTokenizer().pad(
+            encoded,
+            padding=padding,
+            max_length=max_length,
+            return_tensors=return_tensors,
+            return_attention_mask=return_attention_mask,
+        )
+
+    def decode(self, token_ids, skip_special_tokens=True):
+        del skip_special_tokens
+        return "".join(chr(int(token_id) - 1000) for token_id in token_ids if int(token_id) >= 1000)
+
+    @staticmethod
+    def _encode(text):
+        return [1000 + ord(ch) for ch in text]
+
+    def _render_message(self, message):
+        role = message["role"]
+        content = self._render_content(message.get("content", ""))
+        if role == "assistant":
+            text = "<|im_start|>assistant\n"
+            reasoning = message.get("reasoning_content")
+            if reasoning is not None:
+                text += f"<think>\n{reasoning}\n</think>\n\n"
+            text += content
+            for tool_call in message.get("tool_calls", []) or []:
+                function = tool_call.get("function", {})
+                name = function.get("name", "")
+                arguments = json.dumps(function.get("arguments", {}), sort_keys=True)
+                text += f"<tool_call>\n<function={name}>\n{arguments}\n</function>\n</tool_call>\n"
+            return text + "<|im_end|>\n"
+        if role == "tool":
+            return f"<|im_start|>user\n<tool_response>\n{content}\n</tool_response><|im_end|>\n"
+        return f"<|im_start|>{role}\n{content}<|im_end|>\n"
+
+    def _render_content(self, content):
+        if isinstance(content, str):
+            return content
+        rendered = []
+        for item in content:
+            if item.get("type") == "text":
+                rendered.append(item.get("text", ""))
+            elif item.get("type") == "image":
+                rendered.append("<image>")
+            elif item.get("type") == "video":
+                rendered.append("<video>")
+        return "".join(rendered)
+
+
+class _UnsafeReasoningToolTokenizer(_QwenReasoningToolTokenizer):
+    def apply_chat_template(
+        self,
+        messages,
+        *,
+        tokenize=True,
+        add_generation_prompt=False,
+        tools=None,
+        return_dict=False,
+        **kwargs,
+    ):
+        text = "".join(self._render_message(message) for message in messages)
+        if add_generation_prompt:
+            text += "<|different_assistant_start|>"
+        token_ids = self._encode(text)
+        if return_dict:
+            return {
+                "input_ids": torch.tensor([token_ids], dtype=torch.long),
+                "attention_mask": torch.ones((1, len(token_ids)), dtype=torch.long),
+            }
+        return token_ids if tokenize else text
+
+
+class _ExpandingImageProcessor(_QwenReasoningToolTokenizer):
+    image_token_id = 9001
+    video_token_id = 9002
+    image_repeat = 4
+
+    def __call__(
+        self,
+        *,
+        text,
+        images=None,
+        videos=None,
+        video_metadata=None,
+        return_tensors=None,
+        do_sample_frames=False,
+        **kwargs,
+    ):
+        del videos, video_metadata, return_tensors, do_sample_frames, kwargs
+        raw_text = text[0]
+        image_count = 0 if images is None else len(images)
+        parts = raw_text.split("<image>")
+        if len(parts) - 1 != image_count:
+            raise ValueError(f"image placeholder count mismatch: text={len(parts) - 1} images={image_count}")
+        token_ids = []
+        for index, part in enumerate(parts):
+            token_ids.extend(self._encode(part))
+            if index < len(parts) - 1:
+                token_ids.extend([self.image_token_id] * self.image_repeat)
+        return {
+            "input_ids": torch.tensor([token_ids], dtype=torch.long),
+            "attention_mask": torch.ones((1, len(token_ids)), dtype=torch.long),
+        }
+
+    def decode(self, token_ids, skip_special_tokens=True):
+        chunks = []
+        for token_id in token_ids:
+            token_id = int(token_id)
+            if token_id == self.image_token_id:
+                if not skip_special_tokens:
+                    chunks.append("<image>")
+                continue
+            if token_id >= 1000:
+                chunks.append(chr(token_id - 1000))
+        return "".join(chunks)
+
+
 class _TinyAgentLoopMaterializer(AgentLoopWorker):
     def __init__(self):
         self.tokenizer = _TinyChatTokenizer()
@@ -126,6 +271,49 @@ def _tau_messages():
         {"role": "assistant", "content": "A"},
         {"role": "tool", "content": "O"},
         {"role": "assistant", "content": "B"},
+    ]
+
+
+def _qwen_reasoning_tool_tau_messages():
+    return [
+        {"role": "system", "content": "You are a WebOS spreadsheet agent."},
+        {"role": "user", "content": "Make cell A1 bold."},
+        {
+            "role": "tool",
+            "content": [
+                {"type": "text", "text": "Initial spreadsheet screen."},
+                {"type": "image", "image": "before.png"},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "I need to select cell A1 and apply bold formatting.",
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {"name": "CLICK", "arguments": {"coordinate": [59, 128]}},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "content": [
+                {"type": "text", "text": "A1 is selected after the click."},
+                {"type": "image", "image": "after_click.png"},
+            ],
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "The task is complete after pressing the bold control.",
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {"name": "DONE", "arguments": {}},
+                }
+            ],
+        },
     ]
 
 
@@ -185,6 +373,48 @@ def test_tau_store_loads_unified_prompt_parquet_with_optional_tau_messages(tmp_p
     assert store["p-covered"].messages == _tau_messages()
     assert store.get("p-missing") is None
     assert store.get("p-empty") is None
+
+
+def test_tau_store_loads_json_string_tau_messages_from_unified_parquet(tmp_path):
+    parquet_path = tmp_path / "webgym_hpt_train_json_tau.parquet"
+    pd.DataFrame(
+        [
+            {
+                "prompt_uid": "p-covered",
+                "tau_messages": json.dumps(_tau_messages(), ensure_ascii=False),
+            },
+            {
+                "prompt_uid": "p-empty-string",
+                "tau_messages": "",
+            },
+            {
+                "prompt_uid": "p-null",
+                "tau_messages": None,
+            },
+        ]
+    ).to_parquet(parquet_path)
+
+    store = HptTauStore.from_parquet(parquet_path, messages_key="tau_messages")
+
+    assert len(store) == 1
+    assert store["p-covered"].messages == _tau_messages()
+    assert store.get("p-empty-string") is None
+    assert store.get("p-null") is None
+
+
+def test_tau_store_rejects_malformed_json_string_tau_messages(tmp_path):
+    parquet_path = tmp_path / "webgym_hpt_bad_json_tau.parquet"
+    pd.DataFrame(
+        [
+            {
+                "prompt_uid": "p-bad",
+                "tau_messages": "[not valid json",
+            }
+        ]
+    ).to_parquet(parquet_path)
+
+    with pytest.raises(ValueError, match="Invalid JSON tau\\* messages"):
+        HptTauStore.from_parquet(parquet_path, messages_key="tau_messages")
 
 
 def test_tau_store_rejects_duplicate_prompt_uid_even_when_one_tau_is_null(tmp_path):
@@ -277,6 +507,58 @@ def test_tau_adapter_builds_agent_loop_output_with_role_aligned_response_mask():
     assert output.response_logprobs is None
     assert output.reward_score is None
     assert output.extra_fields["hpt_prompt_uid"] == "p0"
+
+
+def test_tau_adapter_materializes_qwen_reasoning_tool_calls_without_prefix_distortion():
+    tokenizer = _QwenReasoningToolTokenizer()
+    payload = HptSftPayload(prompt_uid="p-qwen", messages=_qwen_reasoning_tool_tau_messages())
+
+    output = HptTauToAgentLoopOutputAdapter(tokenizer=tokenizer).to_agent_loop_output(payload)
+
+    full_ids = tokenizer.apply_chat_template(payload.messages, tokenize=True, add_generation_prompt=False)
+    assert output.prompt_ids + output.response_ids == full_ids
+    assert len(output.response_ids) == len(output.response_mask)
+
+    supervised_text = tokenizer.decode(
+        [token_id for token_id, keep in zip(output.response_ids, output.response_mask, strict=True) if keep]
+    )
+    context_text = tokenizer.decode(
+        [token_id for token_id, keep in zip(output.response_ids, output.response_mask, strict=True) if not keep]
+    )
+    assert "I need to select cell A1" in supervised_text
+    assert "<function=CLICK>" in supervised_text
+    assert "The task is complete" in supervised_text
+    assert "<function=DONE>" in supervised_text
+    assert "A1 is selected after the click." in context_text
+
+
+def test_tau_adapter_fail_closed_when_model_template_has_no_safe_assistant_split():
+    payload = HptSftPayload(prompt_uid="p-unsafe", messages=_qwen_reasoning_tool_tau_messages())
+
+    with pytest.raises(ValueError, match="safe tau\\* assistant target split"):
+        HptTauToAgentLoopOutputAdapter(tokenizer=_UnsafeReasoningToolTokenizer()).to_agent_loop_output(payload)
+
+
+def test_tau_adapter_uses_processor_expanded_multimodal_tokenization():
+    tokenizer = _QwenReasoningToolTokenizer()
+    processor = _ExpandingImageProcessor()
+    payload = HptSftPayload(prompt_uid="p-qwen-mm", messages=_qwen_reasoning_tool_tau_messages())
+
+    output = HptTauToAgentLoopOutputAdapter(tokenizer=tokenizer, processor=processor).to_agent_loop_output(payload)
+
+    raw_text = processor.apply_chat_template(payload.messages, tokenize=False, add_generation_prompt=False)
+    expected_ids = processor(
+        text=[raw_text],
+        images=output.multi_modal_data["images"],
+        return_tensors="pt",
+        do_sample_frames=False,
+    )["input_ids"][0].tolist()
+    materialized_ids = output.prompt_ids + output.response_ids
+
+    assert materialized_ids == expected_ids
+    assert materialized_ids.count(processor.image_token_id) == (
+        len(output.multi_modal_data["images"]) * processor.image_repeat
+    )
 
 
 def test_tau_adapter_preserves_multimodal_payload_for_existing_materializer():
