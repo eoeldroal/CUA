@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 import logging
 import os
@@ -165,12 +166,15 @@ class SearchTool(BaseTool):
         self.timeout = config.get("timeout", 30)
 
         self.enable_global_rate_limit = config.get("enable_global_rate_limit", True)
-        self.execution_pool = init_search_execution_pool(
-            num_workers=self.num_workers,
-            enable_global_rate_limit=self.enable_global_rate_limit,
-            rate_limit=self.rate_limit,
-            mode=PoolMode.ThreadMode,
-        )
+        # NOTE:
+        # Search results are already fetched via blocking HTTP requests in
+        # `perform_single_search_batch`. Routing them through an additional Ray
+        # actor pool creates short-lived SearchExecutionWorker / TokenBucketWorker
+        # actors that have been observed to emit noisy SIGABRT teardown logs when
+        # references are dropped during trainer startup or shutdown. Mirror the
+        # DeepEyes image tool mitigation: keep the config fields for compatibility
+        # but execute searches inline via `asyncio.to_thread`.
+        self.execution_pool = None
 
         # Retrieval service configuration
         self.retrieval_service_url = config.get("retrieval_service_url")
@@ -247,10 +251,16 @@ class SearchTool(BaseTool):
             logger.error(f"[SearchTool] {error_msg} Received parameters: {parameters}")
             return ToolResponse(text=json.dumps({"result": error_msg})), 0.0, {}
 
-        # Execute search using Ray execution pool
+        # Execute search inline in a worker thread to avoid nested Ray actor
+        # lifecycle issues from short-lived tool pools.
         try:
-            result_text, metadata = await self.execution_pool.execute.remote(
-                self.execute_search, instance_id, query_list_from_params, self.retrieval_service_url, self.topk, timeout
+            result_text, metadata = await asyncio.to_thread(
+                self.execute_search,
+                instance_id,
+                query_list_from_params,
+                self.retrieval_service_url,
+                self.topk,
+                timeout,
             )
 
             # Store results in instance dictionary

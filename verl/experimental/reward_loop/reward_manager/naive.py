@@ -41,7 +41,8 @@ class NaiveRewardManager(RewardManagerBase):
 
         data_source = data_item.non_tensor_batch["data_source"]
         ground_truth = data_item.non_tensor_batch["reward_model"]["ground_truth"]
-        extra_info = data_item.non_tensor_batch.get("extra_info", {})
+        raw_extra_info = data_item.non_tensor_batch.get("extra_info", {})
+        extra_info = dict(raw_extra_info) if isinstance(raw_extra_info, dict) else {}
         tool_extra_fields = data_item.non_tensor_batch.get("tool_extra_fields", None)
         if tool_extra_fields is not None:
             extra_info.update(tool_extra_fields.items())
@@ -50,6 +51,7 @@ class NaiveRewardManager(RewardManagerBase):
         rollout_reward_scores = data_item.non_tensor_batch.get("reward_scores", {})
         extra_info["num_turns"] = num_turns
         extra_info["rollout_reward_scores"] = rollout_reward_scores
+        extra_info["validate"] = bool(data.meta_info.get("validate", False))
 
         response_str = await self.loop.run_in_executor(
             None, lambda: self.tokenizer.decode(valid_response_ids, skip_special_tokens=True)

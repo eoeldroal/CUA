@@ -40,12 +40,12 @@ def _reset_reward_singletons():
 
 
 @pytest.mark.asyncio
-async def test_search_r1_llm_judge_live_smoke_with_gpt_54_mini():
+async def test_search_r1_llm_judge_live_smoke_with_gpt_4o_mini():
     env_file = _resolve_env_file()
     if not _has_openai_key(env_file):
         pytest.skip("OPENAI_API_KEY is not configured in the current shell or Search-R1 .env")
 
-    assert reward_mod._DEFAULT_JUDGE_MODEL == "gpt-5.4-mini"
+    assert reward_mod._DEFAULT_JUDGE_MODEL == "gpt-4o-mini"
 
     correct_score = await reward_mod.compute_score(
         data_source="searchR1_live",

@@ -115,6 +115,33 @@ def _llm_judge_max_concurrency(config: DictConfig) -> int:
     return max(concurrency, 1)
 
 
+def _llm_judge_general_max_concurrency(config: DictConfig) -> int | None:
+    reward_kwargs = _get_custom_reward_kwargs(config)
+    mode = str(reward_kwargs.get("scoring_mode", "")).strip().lower()
+    if mode != "llm_judge":
+        return None
+    value = reward_kwargs.get("llm_judge_max_concurrency")
+    if value is None:
+        return None
+    try:
+        concurrency = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(concurrency, 1)
+
+
+def _llm_judge_worker_concurrency(config: DictConfig) -> int | None:
+    global_limit = _llm_judge_general_max_concurrency(config)
+    if global_limit is None:
+        return None
+    try:
+        num_workers = int(config.reward.num_workers)
+    except (TypeError, ValueError):
+        num_workers = 1
+    num_workers = max(num_workers, 1)
+    return max(global_limit // num_workers, 1)
+
+
 def _run_coroutine_sync(coro):
     try:
         asyncio.get_running_loop()
@@ -254,9 +281,18 @@ class RewardLoopWorker:
         )
 
     async def compute_score_batch(self, data: DataProto) -> list[dict]:
+        worker_concurrency = _llm_judge_worker_concurrency(self.config)
+        semaphore = asyncio.Semaphore(worker_concurrency) if worker_concurrency is not None else None
+
+        async def _compute_single(index: int):
+            if semaphore is None:
+                return await self.compute_score(data[index : index + 1])
+            async with semaphore:
+                return await self.compute_score(data[index : index + 1])
+
         tasks = []
         for i in range(len(data)):
-            tasks.append(asyncio.create_task(self.compute_score(data[i : i + 1])))
+            tasks.append(asyncio.create_task(_compute_single(i)))
         outputs = await asyncio.gather(*tasks)
         return outputs
 

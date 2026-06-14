@@ -940,6 +940,8 @@ class RayPPOTrainer:
                 size_divisor = self.config.actor_rollout_ref.rollout.agent.num_workers
                 test_gen_batch_padded, pad_size = pad_dataproto_to_divisor(test_gen_batch, size_divisor)
                 test_output_gen_batch_padded = self.async_rollout_manager.generate_sequences(test_gen_batch_padded)
+                test_output_gen_batch_padded.meta_info["validate"] = True
+                test_output_gen_batch_padded.meta_info["global_steps"] = self.global_steps
 
                 should_compute_batch_reward = "rm_scores" not in test_output_gen_batch_padded.batch.keys() and (
                     self.use_rm

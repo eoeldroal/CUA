@@ -9,8 +9,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from WebOSWorld.DeepEyes.deepeyes_common.judge import (
+    DEFAULT_JUDGE_CONNECT_TIMEOUT_SECONDS,
+    DEFAULT_JUDGE_RETRY_DELAYS_SECONDS,
     DeepeyesJudgeRequest,
     DeepeyesJudgeVerdict,
+    _get_judge_client,
     build_deepeyes_judge_request,
     judge_deepeyes_answer,
 )
@@ -101,3 +104,59 @@ def test_deepeyes_judge_raises_cleanly_on_refusal(monkeypatch):
             ground_truth="The countertop is tan.",
             answer_text="tan",
         )
+
+
+def test_deepeyes_judge_client_uses_explicit_timeout_and_disables_sdk_retry(monkeypatch):
+    captured = {}
+
+    class FakeOpenAI:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr("WebOSWorld.DeepEyes.deepeyes_common.judge._judge_client", None)
+    monkeypatch.setattr("WebOSWorld.DeepEyes.deepeyes_common.judge.OpenAI", FakeOpenAI)
+
+    _get_judge_client()
+
+    assert captured["api_key"] == "test-key"
+    assert captured["max_retries"] == 0
+    assert captured["timeout"].connect == DEFAULT_JUDGE_CONNECT_TIMEOUT_SECONDS
+
+
+def test_deepeyes_judge_retries_retryable_errors(monkeypatch):
+    calls = []
+    sleeps = []
+
+    class RetryableJudgeError(Exception):
+        pass
+
+    class FakeResponses:
+        def parse(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) < 3:
+                raise RetryableJudgeError("temporary failure")
+            return SimpleNamespace(
+                output_parsed=DeepeyesJudgeVerdict(judgement="CORRECT"),
+                output=[],
+                output_text='{"judgement":"CORRECT"}',
+                status="completed",
+                incomplete_details=None,
+            )
+
+    class FakeClient:
+        responses = FakeResponses()
+
+    monkeypatch.setattr("WebOSWorld.DeepEyes.deepeyes_common.judge._judge_client", FakeClient())
+    monkeypatch.setattr("WebOSWorld.DeepEyes.deepeyes_common.judge._is_retryable_judge_error", lambda exc: True)
+    monkeypatch.setattr("WebOSWorld.DeepEyes.deepeyes_common.judge.time.sleep", sleeps.append)
+
+    verdict = judge_deepeyes_answer(
+        question="Is the countertop tan or blue?",
+        ground_truth="The countertop is tan.",
+        answer_text="tan",
+    )
+
+    assert verdict == DeepeyesJudgeVerdict(judgement="CORRECT")
+    assert len(calls) == 3
+    assert sleeps == list(DEFAULT_JUDGE_RETRY_DELAYS_SECONDS[:2])
