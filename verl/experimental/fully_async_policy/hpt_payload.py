@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import torch
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput
@@ -145,6 +146,141 @@ def _decode_tau_messages(value: Any, *, prompt_uid: str) -> Any:
     return decoded
 
 
+class _FastProcessorTokenizationUnavailable(Exception):
+    """Raised when a processor does not expose enough structure for safe token cache reconstruction."""
+
+
+class _ProcessorPrefixTokenCache:
+    """Cheap prefix token cache backed by one verified full multimodal processor call."""
+
+    def __init__(self, adapter: "HptTauToAgentLoopOutputAdapter", messages: list[dict[str, Any]]):
+        self.adapter = adapter
+        self.messages = messages
+        self._cache: dict[tuple[int, bool], list[int]] = {}
+
+        raw_full = adapter._render_template(adapter.processor, messages, add_generation_prompt=False)
+        model_inputs = adapter._processor_call(raw_full, messages)
+        self.full_ids = [int(token_id) for token_id in normalize_token_ids(model_inputs["input_ids"])]
+        self.multi_modal_inputs = self._extract_cached_multi_modal_inputs(model_inputs)
+        self.image_counts = self._expansion_counts(
+            model_inputs,
+            grid_key="image_grid_thw",
+            expected_count=len(adapter._extract_multi_modal_data(messages).get("images", [])),
+        )
+        self.video_counts = self._expansion_counts(
+            model_inputs,
+            grid_key="video_grid_thw",
+            expected_count=len(adapter._extract_multi_modal_data(messages).get("videos", [])),
+        )
+
+        expanded_full = self._expand_raw_template(raw_full, require_all=True)
+        if expanded_full != self.full_ids:
+            raise _FastProcessorTokenizationUnavailable("raw template expansion does not match processor input_ids")
+
+        self._cache[(len(messages), False)] = list(self.full_ids)
+
+    def tokenize(self, messages: list[dict[str, Any]], *, add_generation_prompt: bool) -> list[int]:
+        prefix_len = len(messages)
+        if self.messages[:prefix_len] != messages:
+            raise ValueError("processor token cache can only tokenize prefixes of the active tau* messages")
+        key = (prefix_len, bool(add_generation_prompt))
+        if key not in self._cache:
+            raw_prompt = self.adapter._render_template(
+                self.adapter.processor,
+                messages,
+                add_generation_prompt=add_generation_prompt,
+            )
+            self._cache[key] = self._expand_raw_template(raw_prompt, require_all=False)
+        return list(self._cache[key])
+
+    def _expansion_counts(self, model_inputs: Any, *, grid_key: str, expected_count: int) -> list[int]:
+        if expected_count <= 0:
+            return []
+        grid = model_inputs.get(grid_key)
+        if grid is None:
+            raise _FastProcessorTokenizationUnavailable(f"processor output is missing {grid_key}")
+        rows = grid.tolist() if hasattr(grid, "tolist") else grid
+        if len(rows) != expected_count:
+            raise _FastProcessorTokenizationUnavailable(
+                f"{grid_key} row count {len(rows)} does not match payload count {expected_count}"
+            )
+        merge_size = int(getattr(getattr(self.adapter.processor, "image_processor", None), "merge_size", 1) or 1)
+        merge_area = merge_size**2
+        counts = []
+        for row in rows:
+            if len(row) != 3:
+                raise _FastProcessorTokenizationUnavailable(f"{grid_key} row must have 3 values, got {row!r}")
+            temporal, height, width = (int(value) for value in row)
+            expanded = temporal * height * width
+            if expanded % merge_area != 0:
+                raise _FastProcessorTokenizationUnavailable(
+                    f"{grid_key} expanded length {expanded} is not divisible by merge area {merge_area}"
+                )
+            counts.append(expanded // merge_area)
+        return counts
+
+    def _expand_raw_template(self, raw_prompt: str, *, require_all: bool) -> list[int]:
+        raw_ids = self._tokenize_raw_template(raw_prompt)
+
+        image_token_id = getattr(self.adapter.processor, "image_token_id", None)
+        video_token_id = getattr(self.adapter.processor, "video_token_id", None)
+        image_index = 0
+        video_index = 0
+        expanded_ids: list[int] = []
+        for token_id in raw_ids:
+            if image_token_id is not None and token_id == int(image_token_id):
+                if image_index >= len(self.image_counts):
+                    raise _FastProcessorTokenizationUnavailable(
+                        "raw template has more image tokens than payload images"
+                    )
+                expanded_ids.extend([token_id] * self.image_counts[image_index])
+                image_index += 1
+            elif video_token_id is not None and token_id == int(video_token_id):
+                if video_index >= len(self.video_counts):
+                    raise _FastProcessorTokenizationUnavailable(
+                        "raw template has more video tokens than payload videos"
+                    )
+                expanded_ids.extend([token_id] * self.video_counts[video_index])
+                video_index += 1
+            else:
+                expanded_ids.append(token_id)
+
+        if require_all and (image_index != len(self.image_counts) or video_index != len(self.video_counts)):
+            raise _FastProcessorTokenizationUnavailable(
+                "raw template did not consume all multimodal payload placeholders"
+            )
+        return expanded_ids
+
+    def _tokenize_raw_template(self, raw_prompt: str) -> list[int]:
+        tokenizer = getattr(self.adapter.processor, "tokenizer", None) or self.adapter.tokenizer
+        if callable(tokenizer):
+            tokenized = tokenizer(raw_prompt, add_special_tokens=False)
+            raw_ids = tokenized["input_ids"] if isinstance(tokenized, dict) else tokenized
+            return [int(token_id) for token_id in normalize_token_ids(raw_ids)]
+        if hasattr(tokenizer, "_encode"):
+            return [int(token_id) for token_id in tokenizer._encode(raw_prompt)]
+        raise _FastProcessorTokenizationUnavailable("processor tokenizer is not callable")
+
+    @staticmethod
+    def _extract_cached_multi_modal_inputs(model_inputs: Any) -> dict[str, Any]:
+        if hasattr(model_inputs, "convert_to_tensors"):
+            cached = dict(model_inputs.convert_to_tensors("pt"))
+        else:
+            cached = dict(model_inputs)
+        cached.pop("input_ids", None)
+        cached.pop("attention_mask", None)
+        image_grid_thw = cached.get("image_grid_thw")
+        if image_grid_thw is not None and "images_seqlens" not in cached:
+            if not isinstance(image_grid_thw, torch.Tensor):
+                image_grid_thw = torch.as_tensor(image_grid_thw)
+                cached["image_grid_thw"] = image_grid_thw
+            cached["images_seqlens"] = torch.repeat_interleave(
+                image_grid_thw[:, 1] * image_grid_thw[:, 2],
+                image_grid_thw[:, 0],
+            )
+        return cached
+
+
 class HptTauToAgentLoopOutputAdapter:
     """Convert a validated tau* transcript into the existing AgentLoopOutput contract."""
 
@@ -163,30 +299,40 @@ class HptTauToAgentLoopOutputAdapter:
 
     def to_agent_loop_output(self, payload: HptSftPayload) -> AgentLoopOutput:
         messages = payload.messages
+        token_cache = self._build_processor_token_cache(messages) if self.processor is not None else None
         first_assistant_idx = self._first_assistant_index(messages)
         if first_assistant_idx <= 0:
             raise ValueError("tau* messages must contain context before the first assistant target")
 
-        running_ids = self._tokenize(messages[: first_assistant_idx + 1], add_generation_prompt=False)
+        running_ids = self._tokenize(
+            messages[: first_assistant_idx + 1],
+            add_generation_prompt=False,
+            token_cache=token_cache,
+        )
         prompt_ids, first_response_ids = self._split_assistant_target(
             messages,
             first_assistant_idx,
             current_ids=running_ids,
+            token_cache=token_cache,
         )
 
         response_ids = list(first_response_ids)
         response_mask = [1] * len(response_ids)
 
         for message_index in range(first_assistant_idx + 1, len(messages)):
-            next_running_ids = self._tokenize(messages[: message_index + 1], add_generation_prompt=False)
+            next_running_ids = self._tokenize(
+                messages[: message_index + 1],
+                add_generation_prompt=False,
+                token_cache=token_cache,
+            )
             if next_running_ids[: len(running_ids)] != running_ids:
                 raise ValueError(f"tau* tokenization is not prefix-stable at message index {message_index}")
             segment = next_running_ids[len(running_ids) :]
             response_ids.extend(segment)
-            response_mask.extend(self._response_mask_for_segment(messages, message_index, segment))
+            response_mask.extend(self._response_mask_for_segment(messages, message_index, segment, token_cache))
             running_ids = next_running_ids
 
-        self._validate_reconstructed_template(messages, prompt_ids, response_ids, response_mask)
+        self._validate_reconstructed_template(messages, prompt_ids, response_ids, response_mask, token_cache)
 
         if len(response_ids) != len(response_mask):
             raise ValueError(
@@ -195,6 +341,10 @@ class HptTauToAgentLoopOutputAdapter:
             )
         if sum(response_mask) <= 0:
             raise ValueError("tau* adapter produced no supervised assistant tokens")
+
+        extra_fields = {"hpt_prompt_uid": payload.prompt_uid}
+        if token_cache is not None and token_cache.multi_modal_inputs:
+            extra_fields["hpt_multi_modal_inputs"] = token_cache.multi_modal_inputs
 
         return AgentLoopOutput(
             prompt_ids=prompt_ids,
@@ -205,7 +355,7 @@ class HptTauToAgentLoopOutputAdapter:
             reward_score=None,
             num_turns=len(messages),
             metrics=AgentLoopMetrics(),
-            extra_fields={"hpt_prompt_uid": payload.prompt_uid},
+            extra_fields=extra_fields,
         )
 
     @staticmethod
@@ -215,38 +365,51 @@ class HptTauToAgentLoopOutputAdapter:
                 return index
         raise ValueError("tau* messages must contain at least one assistant message")
 
-    def _tokenize(self, messages: list[dict[str, Any]], *, add_generation_prompt: bool) -> list[int]:
+    def _tokenize(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        add_generation_prompt: bool,
+        token_cache: "_ProcessorPrefixTokenCache | None" = None,
+    ) -> list[int]:
+        if token_cache is not None:
+            return token_cache.tokenize(messages, add_generation_prompt=add_generation_prompt)
         if self.processor is not None:
-            raw_prompt = apply_chat_template(
-                self.processor,
-                messages,
-                tools=self.tools,
-                add_generation_prompt=add_generation_prompt,
-                tokenize=False,
-                **self.apply_chat_template_kwargs,
-            )
-            multi_modal_data = self._extract_multi_modal_data(messages)
-            images = multi_modal_data.get("images")
-            videos = multi_modal_data.get("videos")
-            if images is not None and len(images) == 0:
-                images = None
-            if videos is not None and len(videos) == 0:
-                videos = None
-            if videos is not None:
-                videos, video_metadatas = zip(*videos, strict=False)
-                videos, video_metadatas = list(videos), list(video_metadatas)
-            else:
-                video_metadatas = None
-            model_inputs = self.processor(
-                text=[raw_prompt],
-                images=images,
-                videos=videos,
-                video_metadata=video_metadatas,
-                return_tensors="pt",
-                do_sample_frames=False,
-            )
-            return [int(token_id) for token_id in normalize_token_ids(model_inputs["input_ids"])]
+            return self._tokenize_with_processor(messages, add_generation_prompt=add_generation_prompt)
 
+        return self._tokenize_with_tokenizer(messages, add_generation_prompt=add_generation_prompt)
+
+    def _tokenize_with_processor(self, messages: list[dict[str, Any]], *, add_generation_prompt: bool) -> list[int]:
+        raw_prompt = self._render_template(self.processor, messages, add_generation_prompt=add_generation_prompt)
+        model_inputs = self._processor_call(raw_prompt, messages)
+        return [int(token_id) for token_id in normalize_token_ids(model_inputs["input_ids"])]
+
+    def _processor_call(self, raw_prompt: str, messages: list[dict[str, Any]]):
+        if self.processor is None:
+            raise ValueError("processor call requested without a processor")
+
+        multi_modal_data = self._extract_multi_modal_data(messages)
+        images = multi_modal_data.get("images")
+        videos = multi_modal_data.get("videos")
+        if images is not None and len(images) == 0:
+            images = None
+        if videos is not None and len(videos) == 0:
+            videos = None
+        if videos is not None:
+            videos, video_metadatas = zip(*videos, strict=False)
+            videos, video_metadatas = list(videos), list(video_metadatas)
+        else:
+            video_metadatas = None
+        return self.processor(
+            text=[raw_prompt],
+            images=images,
+            videos=videos,
+            video_metadata=video_metadatas,
+            return_tensors="pt",
+            do_sample_frames=False,
+        )
+
+    def _tokenize_with_tokenizer(self, messages: list[dict[str, Any]], *, add_generation_prompt: bool) -> list[int]:
         tokenized = apply_chat_template(
             self.tokenizer,
             messages,
@@ -257,22 +420,56 @@ class HptTauToAgentLoopOutputAdapter:
         )
         return [int(token_id) for token_id in normalize_token_ids(tokenized)]
 
+    def _render_template(
+        self,
+        processor_or_tokenizer,
+        messages: list[dict[str, Any]],
+        *,
+        add_generation_prompt: bool,
+    ) -> str:
+        return apply_chat_template(
+            processor_or_tokenizer,
+            messages,
+            tools=self.tools,
+            add_generation_prompt=add_generation_prompt,
+            tokenize=False,
+            **self.apply_chat_template_kwargs,
+        )
+
+    def _build_processor_token_cache(self, messages: list[dict[str, Any]]) -> "_ProcessorPrefixTokenCache | None":
+        if self.processor is not None:
+            try:
+                return _ProcessorPrefixTokenCache(self, messages)
+            except _FastProcessorTokenizationUnavailable:
+                return None
+        return None
+
     def _response_mask_for_segment(
         self,
         messages: list[dict[str, Any]],
         message_index: int,
         segment: list[int],
+        token_cache: "_ProcessorPrefixTokenCache | None" = None,
     ) -> list[int]:
         if messages[message_index].get("role") != "assistant":
             return [0] * len(segment)
 
-        previous_ids = self._tokenize(messages[:message_index], add_generation_prompt=False)
-        current_ids = self._tokenize(messages[: message_index + 1], add_generation_prompt=False)
+        previous_ids = self._tokenize(
+            messages[:message_index],
+            add_generation_prompt=False,
+            token_cache=token_cache,
+        )
+        current_ids = self._tokenize(
+            messages[: message_index + 1],
+            add_generation_prompt=False,
+            token_cache=token_cache,
+        )
         prompt_ids, _response_ids = self._split_assistant_target(
             messages,
             message_index,
             current_ids=current_ids,
             previous_ids=previous_ids,
+            token_cache=token_cache,
         )
         context_len = len(prompt_ids) - len(previous_ids)
         if context_len < 0 or context_len > len(segment):
@@ -289,6 +486,7 @@ class HptTauToAgentLoopOutputAdapter:
         *,
         current_ids: list[int],
         previous_ids: list[int] | None = None,
+        token_cache: "_ProcessorPrefixTokenCache | None" = None,
     ) -> tuple[list[int], list[int]]:
         if messages[message_index].get("role") != "assistant":
             raise ValueError(f"tau* split requested for non-assistant message index {message_index}")
@@ -297,6 +495,7 @@ class HptTauToAgentLoopOutputAdapter:
         previous_ids = list(previous_ids) if previous_ids is not None else self._tokenize(
             previous_messages,
             add_generation_prompt=False,
+            token_cache=token_cache,
         )
         if current_ids[: len(previous_ids)] != previous_ids:
             raise ValueError(
@@ -304,7 +503,11 @@ class HptTauToAgentLoopOutputAdapter:
                 f"{message_index}"
             )
 
-        generation_prompt_ids = self._tokenize(previous_messages, add_generation_prompt=True)
+        generation_prompt_ids = self._tokenize(
+            previous_messages,
+            add_generation_prompt=True,
+            token_cache=token_cache,
+        )
         if current_ids[: len(generation_prompt_ids)] == generation_prompt_ids and len(generation_prompt_ids) < len(
             current_ids
         ):
@@ -373,8 +576,9 @@ class HptTauToAgentLoopOutputAdapter:
         prompt_ids: list[int],
         response_ids: list[int],
         response_mask: list[int],
+        token_cache: "_ProcessorPrefixTokenCache | None" = None,
     ) -> None:
-        full_ids = self._tokenize(messages, add_generation_prompt=False)
+        full_ids = self._tokenize(messages, add_generation_prompt=False, token_cache=token_cache)
         reconstructed_ids = prompt_ids + response_ids
         if reconstructed_ids != full_ids:
             raise ValueError(

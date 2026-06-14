@@ -31,6 +31,23 @@ class _HptAgentLoopMaterializer(AgentLoopWorker):
         self.distillation_enabled = False
         self.teacher_server_manager = None
 
+    def _compute_multi_modal_inputs(self, output, input_ids) -> dict[str, torch.Tensor]:
+        cached = output.extra_fields.pop("hpt_multi_modal_inputs", None)
+        if cached is None:
+            return super()._compute_multi_modal_inputs(output, input_ids)
+
+        multi_modal_inputs = dict(cached)
+        image_grid_thw = multi_modal_inputs.get("image_grid_thw")
+        if image_grid_thw is not None and "images_seqlens" not in multi_modal_inputs:
+            if not isinstance(image_grid_thw, torch.Tensor):
+                image_grid_thw = torch.as_tensor(image_grid_thw)
+                multi_modal_inputs["image_grid_thw"] = image_grid_thw
+            multi_modal_inputs["images_seqlens"] = torch.repeat_interleave(
+                image_grid_thw[:, 1] * image_grid_thw[:, 2],
+                image_grid_thw[:, 0],
+            )
+        return multi_modal_inputs
+
 
 class HptBatchAssembler:
     """Turn routed HPT rollout samples into learner-consumable DataProto rows."""

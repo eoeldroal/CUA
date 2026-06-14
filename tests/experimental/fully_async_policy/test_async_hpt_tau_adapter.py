@@ -206,6 +206,10 @@ class _ExpandingImageProcessor(_QwenReasoningToolTokenizer):
     image_token_id = 9001
     video_token_id = 9002
     image_repeat = 4
+    image_processor = SimpleNamespace(merge_size=1)
+
+    def __init__(self):
+        self.tokenizer = _ImageAwareRawTemplateTokenizer(self.image_token_id)
 
     def __call__(
         self,
@@ -229,10 +233,13 @@ class _ExpandingImageProcessor(_QwenReasoningToolTokenizer):
             token_ids.extend(self._encode(part))
             if index < len(parts) - 1:
                 token_ids.extend([self.image_token_id] * self.image_repeat)
-        return {
+        result = {
             "input_ids": torch.tensor([token_ids], dtype=torch.long),
             "attention_mask": torch.ones((1, len(token_ids)), dtype=torch.long),
         }
+        if image_count:
+            result["image_grid_thw"] = torch.tensor([[1, 1, self.image_repeat]] * image_count, dtype=torch.long)
+        return result
 
     def decode(self, token_ids, skip_special_tokens=True):
         chunks = []
@@ -245,6 +252,31 @@ class _ExpandingImageProcessor(_QwenReasoningToolTokenizer):
             if token_id >= 1000:
                 chunks.append(chr(token_id - 1000))
         return "".join(chunks)
+
+
+class _ImageAwareRawTemplateTokenizer:
+    def __init__(self, image_token_id):
+        self.image_token_id = image_token_id
+
+    def __call__(self, text, *, add_special_tokens=False):
+        del add_special_tokens
+        token_ids = []
+        parts = text.split("<image>")
+        for index, part in enumerate(parts):
+            token_ids.extend(_QwenReasoningToolTokenizer._encode(part))
+            if index < len(parts) - 1:
+                token_ids.append(self.image_token_id)
+        return {"input_ids": token_ids}
+
+
+class _CountingExpandingImageProcessor(_ExpandingImageProcessor):
+    def __init__(self):
+        super().__init__()
+        self.call_count = 0
+
+    def __call__(self, *args, **kwargs):
+        self.call_count += 1
+        return super().__call__(*args, **kwargs)
 
 
 class _TinyAgentLoopMaterializer(AgentLoopWorker):
@@ -559,6 +591,28 @@ def test_tau_adapter_uses_processor_expanded_multimodal_tokenization():
     assert materialized_ids.count(processor.image_token_id) == (
         len(output.multi_modal_data["images"]) * processor.image_repeat
     )
+    response_image_masks = [
+        keep
+        for token_id, keep in zip(output.response_ids, output.response_mask, strict=True)
+        if token_id == processor.image_token_id
+    ]
+    assert response_image_masks == [0] * processor.image_repeat
+
+
+def test_tau_adapter_processor_fast_path_avoids_prefix_image_reprocessing():
+    tokenizer = _QwenReasoningToolTokenizer()
+    processor = _CountingExpandingImageProcessor()
+    payload = HptSftPayload(prompt_uid="p-qwen-mm", messages=_qwen_reasoning_tool_tau_messages())
+
+    output = HptTauToAgentLoopOutputAdapter(tokenizer=tokenizer, processor=processor).to_agent_loop_output(payload)
+
+    assert processor.call_count == 1
+    assert output.prompt_ids + output.response_ids == processor(
+        text=[processor.apply_chat_template(payload.messages, tokenize=False, add_generation_prompt=False)],
+        images=output.multi_modal_data["images"],
+        return_tensors="pt",
+        do_sample_frames=False,
+    )["input_ids"][0].tolist()
 
 
 def test_tau_adapter_preserves_multimodal_payload_for_existing_materializer():

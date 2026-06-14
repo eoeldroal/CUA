@@ -9,7 +9,7 @@ from omegaconf import OmegaConf
 
 from verl import DataProto
 from verl.experimental.fully_async_policy.detach_utils import RolloutSample, assemble_batch_from_rollout_samples
-from verl.experimental.fully_async_policy.hpt_assembler import HptBatchAssembler
+from verl.experimental.fully_async_policy.hpt_assembler import HptBatchAssembler, _HptAgentLoopMaterializer
 from verl.experimental.fully_async_policy.hpt_gate import HptRouteMetadata
 from verl.experimental.fully_async_policy.hpt_payload import HptSftPayload
 from verl.trainer.ppo.core_algos import AdvantageEstimator
@@ -291,6 +291,22 @@ def test_hpt_batch_assembler_passes_processor_to_tau_adapter():
     assembler = HptBatchAssembler(config=_config(), tokenizer=_TinyChatTokenizer(), processor=processor)
 
     assert assembler.adapter.processor is processor
+
+
+def test_hpt_materializer_reuses_cached_multimodal_inputs_without_processor_recompute():
+    materializer = object.__new__(_HptAgentLoopMaterializer)
+    cached = {
+        "image_grid_thw": torch.tensor([[1, 2, 3]], dtype=torch.long),
+        "pixel_values": torch.ones(6, 4),
+    }
+    output = type("Output", (), {"extra_fields": {"hpt_multi_modal_inputs": cached}})()
+
+    result = materializer._compute_multi_modal_inputs(output, input_ids=torch.ones(1, 8, dtype=torch.long))
+
+    assert result["pixel_values"] is cached["pixel_values"]
+    assert result["image_grid_thw"] is cached["image_grid_thw"]
+    assert result["images_seqlens"].tolist() == [6]
+    assert "hpt_multi_modal_inputs" not in output.extra_fields
 
 
 def test_hpt_assembly_mixes_rl_and_sft_with_common_schema_and_prompt_equal_denominator():
