@@ -70,6 +70,17 @@ Signed-off-by: Your Name <your.email@example.com>
 
 Review comments from agent bots (e.g., gemini-code-assist) can be outdated or wrong. Always verify their suggestions against the current state of the repo before applying them.
 
+### Secrets
+
+- Never hardcode API keys, tokens, passwords, or credentials in source code,
+  scripts, notebooks, configs, docs, tests, or examples.
+- Keep all local secrets in ignored `.env` files only, and load them through
+  environment variables such as `OPENAI_API_KEY`, `HF_TOKEN`, or
+  `WANDB_API_KEY`.
+- Do not commit `.env` files. If a secret appears in git history or a pushed
+  branch, treat it as compromised: revoke it first, then clean the repository
+  history before pushing again.
+
 ---
 
 ## Domain-Specific Guides

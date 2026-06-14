@@ -107,6 +107,9 @@ Recommended first-pass validation flags:
 - `--cuda-graph-max-bs 32`
 - `--mem-fraction-static 0.5`
 
+These values are for conservative bring-up only. They are not the preferred
+long-running settings on a large-memory machine.
+
 Recommended environment variables for this environment:
 
 - `SGLANG_NUMA_BIND_V2=0`
@@ -155,6 +158,69 @@ Validated local status:
 If scheduler initialization fails again, keep the test on a single GPU and
 treat it as a serving/runtime compatibility issue before any `dp-size=8`
 debugging.
+
+## Proven 8-GPU Launch Shape
+
+For current local runs, the most reliable 8-GPU pattern is to keep the launch
+shape that already succeeded for the direct-RL checkpoint and only swap the
+checkpoint path first.
+
+Observed successful properties of that launch:
+
+- use `sglang serve`, not a different entrypoint mix
+- keep `--tp-size 1 --dp-size 8`
+- keep `--disable-overlap-schedule`
+- keep `--disable-piecewise-cuda-graph`
+- keep `--disable-cuda-graph`
+- do not force parser flags unless required by a regression investigation
+- avoid introducing extra context/prefill/memory flags until the same launch
+  shape is reproduced on the new checkpoint
+
+Important local lesson:
+
+- if a new checkpoint fails while a previous checkpoint succeeded, do not
+  change launch shape and checkpoint at the same time
+- first retry with the previously successful launch shape and only replace
+  `--model-path`
+
+Current practical rule for shared machines:
+
+- when the retrieval server is alive on GPUs 6 and 7, prefer
+  `--mem-fraction-static 0.7`
+- on a dedicated machine, it is reasonable to allow a higher fraction after
+  the server is stable
+
+Recommended 8-GPU command template:
+
+```bash
+export SGLANG_NUMA_BIND_V2=0
+export SGLANG_ENABLE_TORCH_INFERENCE_MODE=1
+export TORCHINDUCTOR_CACHE_DIR=/NHNHOME/OSWorld/.cache/torchinductor
+export TRITON_CACHE_DIR=/NHNHOME/OSWorld/.cache/triton
+export TORCH_EXTENSIONS_DIR=/NHNHOME/OSWorld/.cache/torch_extensions
+export PYTHONFAULTHANDLER=1
+export TORCH_SHOW_CPP_STACKTRACES=1
+
+mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR"
+
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+sglang serve \
+  --model-path /path/to/checkpoint \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --trust-remote-code \
+  --enable-multimodal \
+  --attention-backend triton \
+  --mm-attention-backend triton_attn \
+  --disable-overlap-schedule \
+  --disable-piecewise-cuda-graph \
+  --disable-cuda-graph \
+  --cuda-graph-max-bs 32 \
+  --mem-fraction-static 0.7 \
+  --tp-size 1 \
+  --dp-size 8 \
+  --log-level debug
+```
 
 ## Scaling Rule
 
@@ -264,6 +330,60 @@ Keep the evaluator contract unchanged:
 - when vendored `ARM-Thinker/verl` tool contracts drift from the benchmark
   contract, prefer a benchmark-local tool module plus a separate YAML
 
+## Exact-Match Re-Scoring Policy
+
+For the current local `VStarBench` and `HRBench` workflow, prediction files are
+the source of truth. Rebuild comparison tables from the saved prediction
+`.xlsx` files rather than reusing judge result files.
+
+Current exact-match workflow:
+
+1. keep the original prediction `.xlsx`
+2. reopen that file in the `VLMeval` environment
+3. run dataset evaluation again with `model='exact_matching'`
+4. build summary tables from the regenerated `_acc.csv`
+
+This keeps the inference run fixed while allowing judge-free rescoring later.
+
+## Partial `@4` Policy
+
+When only existing runs are available, use the following terminology
+explicitly:
+
+- `sample@4`: four independent inference runs for the same benchmark/model
+- `cycle@4`: one `HRBench` run with `cycle_category = 0..3`
+- `partial EM`: a table that mixes exact-match rescoring of existing
+  predictions with incomplete `@4` coverage
+
+Current local rule:
+
+- `HRBench4K` and `HRBench8K` existing runs can be aggregated into `mean@4`
+  and `best@4` from `cycle_category = 0..3`
+- `VStarBench` existing runs are currently single-sample only, so `mean@4`
+  and `best@4` are partial unless three additional reruns are added
+
+This means the fast local table is a `cycle@4` proxy for `HRBench`, not a
+strict four-rerun `sample@4` result.
+
+## Current Partial EM Snapshot
+
+Current exact-match partial table from saved predictions:
+
+| Model | VStar mean@4 | VStar best@4 | HRBench4K mean@4 `all / cross / single` | HRBench4K best@4 `all / cross / single` | HRBench8K mean@4 `all / cross / single` | HRBench8K best@4 `all / cross / single` | Existing Coverage |
+|---|---:|---:|---|---|---|---|---|
+| Base 2B + tool | `58.64` | `58.64` | `62.88 / 50.75 / 75.00` | `64.50 / 52.00 / 79.00` | `54.13 / 44.00 / 64.25` | `61.00 / 52.00 / 70.00` | `VStar 1/4`, `HR 4/4` |
+| SKD+RL 2B + tool | `65.97` | `65.97` | `66.63 / 53.00 / 80.25` | `68.50 / 55.00 / 82.00` | `59.63 / 51.50 / 67.75` | `63.50 / 55.00 / 74.00` | `VStar 1/4`, `HR 4/4` |
+| OPKD+RL 2B + tool | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | `N/A` | `existing 없음` |
+| Direct-RL 2B + tool | `62.30` | `62.30` | `65.25 / 54.50 / 76.00` | `70.00 / 60.00 / 80.00` | `58.88 / 48.50 / 69.25` | `61.00 / 50.00 / 75.00` | `VStar 1/4`, `HR 4/4` |
+
+Interpretation:
+
+- `SKD+RL` is the strongest current `HRBench` mean@4 model in the partial EM
+  table
+- `Direct-RL` has a strong `best@4` profile on `HRBench`
+- `VStarBench` values above are still partial because existing coverage is
+  `1/4`
+
 ## Execution Guidance
 
 - use `run.py --config ...`
@@ -276,6 +396,19 @@ Keep the evaluator contract unchanged:
 - if a direct smoke script and `run.py` disagree, debug the pipeline
   difference before expanding the implementation surface
 
+Recommended launch/eval wrappers for repeated local runs:
+
+- [launch_arm_thinker_sglang_server.sh](/NHNHOME/OSWorld/VLMEvalKit/scripts/launch_arm_thinker_sglang_server.sh)
+- [run_arm_thinker_eval.sh](/NHNHOME/OSWorld/VLMEvalKit/scripts/run_arm_thinker_eval.sh)
+
+These wrappers are intentionally thin:
+
+- the server wrapper keeps the proven direct-RL `sglang serve` launch shape by
+  default
+- the eval wrapper mirrors the existing `nohup bash -lc 'cd VLMEvalKit && python run.py ...'`
+  pattern
+- change checkpoint/config/work-dir first, not the whole execution recipe
+
 ## Current Known Blockers
 
 - do not use `sglang_router` as the first bring-up path in this environment
@@ -287,7 +420,8 @@ Keep the evaluator contract unchanged:
 - `run.py --config` works with `CustomMCQDataset` plus a small TSV under `LMUDataRoot()`
 - the benchmark-local zoom tool removes the previous `image parameter is missing` failure in the `run.py` path
 - a `VStarBench` pilot with 48 samples, `api_nproc=16`, `judge_api_nproc=16`, judge `gpt-4o-mini`, infer fail rate `0/48`, judge fail rate `0/48`, and overall accuracy `29/48 = 60.42%`
-- judge-free normalized exact results from prediction `.xlsx` files: `VStarBench` base 2B + tool `58.64%`, trained 2B + tool `65.97%`; `HRBench4K` base `63.00%`, trained `66.63%`; `HRBench8K` base `54.12%`, trained `59.63%`
+- judge-free exact results from prediction `.xlsx` files currently compare base 2B + tool vs trained 2B + tool vs direct-RL 2B + tool as:
+  - `VStarBench 58.64 / 65.97 / 62.30`, `HRBench4K 63.00 / 66.63 / 65.25`, `HRBench8K 54.12 / 59.63 / 58.88`
 - current comparison should exclude `ScreenSpot_Pro_*`; those GUI click tasks are not comparable to the MCQ/tool-use runs above
 - current local policy for `VStarBench`, `HRBench4K`, and `HRBench8K` is judge-free `exact_matching` after deterministic normalization of wrapped predictions and `<answer>...</answer>` tags
 

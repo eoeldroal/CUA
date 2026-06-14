@@ -114,6 +114,11 @@ Current validated milestones:
 - final comparison tables should be rebuilt from the saved prediction `.xlsx`
   files, not from judge result files, by applying deterministic `<answer>`
   extraction and exact option matching
+- exact-match rescoring of saved `HRBench` predictions can be aggregated into a
+  `cycle@4` proxy because one run already contains `cycle_category = 0..3`
+- existing `VStarBench` runs are still single-sample only, so any current
+  `mean@4` or `best@4` value there should be labeled as partial until three
+  more reruns are added
 
 Current caveat:
 
@@ -128,13 +133,17 @@ Current caveat:
 
 Current observed benchmark behavior:
 
-- on `VStarBench`, the trained 2B tool model outperforms the base plain model
-- on `HRBench4K/8K`, the base plain model outperforms the trained 2B tool
-  model, especially on `cross` questions
-- the `2B->8B` async SKD chart-only checkpoint underperforms both of the above
-  on `VStarBench`
-- when judge-free normalized exact matching is used, trained tool outputs are
-  more stable because they rely less on external answer remapping
+- under judge-free tool-attached comparison, the trained 2B tool model
+  outperforms the base 2B + tool model on `VStarBench`, `HRBench4K`, and
+  `HRBench8K`
+- the direct-RL 2B + tool checkpoint sits between those two: stronger than
+  base + tool, weaker than the trained 2B continue-RL checkpoint
+- the `2B->8B` async SKD chart-only checkpoint still underperforms the 2B
+  continue-RL model on `VStarBench`
+- tool-attached judge-free results are currently:
+  - base 2B + tool: `VStarBench 58.64`, `HRBench4K 63.00`, `HRBench8K 54.12`
+  - trained 2B + tool: `VStarBench 65.97`, `HRBench4K 66.63`, `HRBench8K 59.63`
+  - direct-RL 2B + tool: `VStarBench 62.30`, `HRBench4K 65.25`, `HRBench8K 58.88`
 
 The likely interpretation is:
 
