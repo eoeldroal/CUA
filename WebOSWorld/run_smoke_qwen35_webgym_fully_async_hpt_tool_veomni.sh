@@ -4,9 +4,11 @@ set -xeuo pipefail
 # Smoke launcher for the async HPT WebGym path.
 #
 # This is intentionally separate from the long-running HPT launcher. It keeps
-# the same HPT contracts but uses the small 3-row unified parquet and the 0.8B
+# the same HPT contracts but uses a small mixed unified parquet and the 0.8B
 # Qwen3.5 model so we can exercise the real fully-async RL path before paying
-# for a full training run.
+# for a full training run. The default dataset contains all currently accepted
+# tau* rows plus complexity 1-2 missing-tau rows, and starts with
+# tau/missing/tau/missing so a short smoke run checks both branches.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERL_ROOT="${VERL_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
@@ -14,11 +16,11 @@ cd "${VERL_ROOT}"
 
 RUN_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 
-WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt_smoke_qwen37_tau_3row}"
+WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing}"
 WEBGYM_TOOL_CONFIG_PATH="${WEBGYM_TOOL_CONFIG_PATH:-${VERL_ROOT}/WebOSWorld/config/tool_config/webgym_rl_tool_config.yaml}"
 WEBGYM_SYSTEM_PROMPT_PATH="${WEBGYM_SYSTEM_PROMPT_PATH:-${VERL_ROOT}/WebOSWorld/webgym_rl/system_prompt_webgym_rl_action_named.txt}"
 WEBGYM_INITIAL_MODEL_PATH="${WEBGYM_INITIAL_MODEL_PATH:-${VERL_ROOT}/models/Qwen3.5-0.8B}"
-WEBGYM_EXPERIMENT_NAME="${WEBGYM_EXPERIMENT_NAME:-smoke_qwen35_0_8b_hpt_webgym_qwen37_tau_3row}"
+WEBGYM_EXPERIMENT_NAME="${WEBGYM_EXPERIMENT_NAME:-smoke_qwen35_0_8b_hpt_webgym_qwen37_tau_mixed_50_c12_missing}"
 ROLLOUT_DATA_DIR="${ROLLOUT_DATA_DIR:-${VERL_ROOT}/logs/rollout_data/smoke_qwen35_webgym_fully_async_hpt_tool_veomni_${RUN_TIMESTAMP}}"
 
 if [[ ! -f "${WEBGYM_HPT_DATASET_DIR}/train.parquet" ]]; then
@@ -62,9 +64,11 @@ HPT_ROLLOUT_CORRECTION_ARGS=(
 )
 
 HPT_CONFIG_ARGS=(
-    # Match the main HPT launcher. Force-routing experiments should be passed as
-    # explicit CLI overrides, e.g. async_hpt.gamma=1.0.
+    # Force SFT routing in the smoke profile. Rows with tau_messages exercise
+    # the SFT materialization/loss path; rows without tau_messages must visibly
+    # fall back to generated RL rollout with missing-tau metrics.
     async_hpt.enabled=True
+    async_hpt.gamma=1.0
     "async_hpt.tau_dataset_path=${WEBGYM_HPT_DATASET_DIR}/train.parquet"
     async_hpt.tau_messages_key=tau_messages
 )
@@ -126,7 +130,7 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     data.train_batch_size=0 \
     "${HPT_SAMPLE_SHAPE_ARGS[@]}" \
     data.return_raw_chat=True \
-    data.shuffle=True \
+    data.shuffle=False \
     "${HPT_ALGORITHM_ARGS[@]}" \
     "${HPT_ROLLOUT_CORRECTION_ARGS[@]}" \
     "${HPT_CONFIG_ARGS[@]}" \
@@ -138,7 +142,7 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     actor_rollout_ref.actor.use_torch_compile=True \
     "${HPT_ACTOR_ARGS[@]}" \
     actor_rollout_ref.actor.optim.lr=1e-6 \
-    actor_rollout_ref.actor.optim.total_training_steps=5 \
+    actor_rollout_ref.actor.optim.total_training_steps=50 \
     actor_rollout_ref.actor.ppo_mini_batch_size=4 \
     actor_rollout_ref.actor.use_dynamic_bsz=True \
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=24576 \
@@ -171,8 +175,8 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.val_kwargs.do_sample=True \
     actor_rollout_ref.rollout.val_kwargs.n=8 \
     actor_rollout_ref.rollout.multi_turn.enable=True \
-    actor_rollout_ref.rollout.multi_turn.max_user_turns=5 \
-    actor_rollout_ref.rollout.multi_turn.max_assistant_turns=5 \
+    actor_rollout_ref.rollout.multi_turn.max_user_turns=30 \
+    actor_rollout_ref.rollout.multi_turn.max_assistant_turns=30 \
     actor_rollout_ref.rollout.multi_turn.max_assistant_response_tokens=8192 \
     actor_rollout_ref.rollout.multi_turn.max_parallel_calls=5 \
     "actor_rollout_ref.rollout.multi_turn.tool_config_path=${WEBGYM_TOOL_CONFIG_PATH}" \
@@ -209,8 +213,8 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     trainer.n_gpus_per_node=4 \
     rollout.nnodes=1 \
     rollout.n_gpus_per_node=4 \
-    rollout.total_rollout_steps=4 \
-    trainer.total_training_steps=5 \
+    rollout.total_rollout_steps=50 \
+    trainer.total_training_steps=50 \
     trainer.total_epochs=100 \
     "${HPT_ASYNC_ARGS[@]}" \
     "$@"

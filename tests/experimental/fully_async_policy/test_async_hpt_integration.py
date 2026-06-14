@@ -23,7 +23,15 @@ from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 
 _RollouterImpl = FullyAsyncRollouter.__ray_actor_class__
 _TrainerImpl = FullyAsyncTrainer.__ray_actor_class__
-_QWEN37_SMOKE_TRAIN_PARQUET = Path("data/webgym_hpt_smoke_qwen37_tau_3row/train.parquet")
+_QWEN37_MIXED_SMOKE_TRAIN_PARQUET = Path(
+    "data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet"
+)
+_QWEN37_MIXED_SMOKE_PROMPT_UIDS = (
+    "tau_smoke_spreadsheet_bold_header_1_2",
+    "qwen37_tau_missing:spreadsheet_annual_change_rate_1_2",
+    "tau_smoke_spreadsheet_calculate_product_prices_1_2",
+    "qwen37_tau_missing:spreadsheet_bgcolor_column_1_2",
+)
 
 
 class _TinyChatTokenizer:
@@ -498,19 +506,28 @@ async def test_hpt_integration_materializes_deferred_rl_payload_with_sft_payload
 
 
 @pytest.mark.asyncio
-async def test_qwen37_three_row_smoke_parquet_replays_through_hpt_offline_path():
-    if not _QWEN37_SMOKE_TRAIN_PARQUET.exists():
-        pytest.skip(f"Qwen3.7 tau smoke parquet not found: {_QWEN37_SMOKE_TRAIN_PARQUET}")
+async def test_qwen37_mixed_smoke_parquet_subset_replays_through_hpt_offline_path():
+    if not _QWEN37_MIXED_SMOKE_TRAIN_PARQUET.exists():
+        pytest.skip(f"Qwen3.7 tau smoke parquet not found: {_QWEN37_MIXED_SMOKE_TRAIN_PARQUET}")
 
-    config = _config(str(_QWEN37_SMOKE_TRAIN_PARQUET), gamma=1.0, beta=1.0)
+    config = _config(str(_QWEN37_MIXED_SMOKE_TRAIN_PARQUET), gamma=1.0, beta=1.0)
     config.actor_rollout_ref.rollout.prompt_length = 4096
     config.actor_rollout_ref.rollout.response_length = 2048
-    source_samples = _source_samples_from_parquet(_QWEN37_SMOKE_TRAIN_PARQUET, config)
+    all_source_samples = _source_samples_from_parquet(_QWEN37_MIXED_SMOKE_TRAIN_PARQUET, config)
+    samples_by_prompt_uid = {
+        str(sample.full_batch.non_tensor_batch["prompt_uid"][0]): sample for sample in all_source_samples
+    }
+    missing_fixture_uids = [
+        prompt_uid for prompt_uid in _QWEN37_MIXED_SMOKE_PROMPT_UIDS if prompt_uid not in samples_by_prompt_uid
+    ]
+    assert missing_fixture_uids == []
+    source_samples = [samples_by_prompt_uid[prompt_uid] for prompt_uid in _QWEN37_MIXED_SMOKE_PROMPT_UIDS]
 
     assert [sample.full_batch.non_tensor_batch["prompt_uid"][0] for sample in source_samples] == [
         "tau_smoke_spreadsheet_bold_header_1_2",
+        "qwen37_tau_missing:spreadsheet_annual_change_rate_1_2",
         "tau_smoke_spreadsheet_calculate_product_prices_1_2",
-        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_missing:spreadsheet_bgcolor_column_1_2",
     ]
     assert all(len(sample.full_batch) == 4 for sample in source_samples)
 
@@ -530,41 +547,77 @@ async def test_qwen37_three_row_smoke_parquet_replays_through_hpt_offline_path()
 
     assert rollouter.hpt_rollout_gate.statistics() == {
         "hpt/num_sft_routed": 2,
-        "hpt/num_rl_routed": 1,
-        "hpt/missing_tau_count": 1,
+        "hpt/num_rl_routed": 2,
+        "hpt/missing_tau_count": 2,
     }
 
     queued_samples = [ray.cloudpickle.loads(payload) for payload in queue_client.payloads]
-    assert [sample.hpt_route.is_sft for sample in queued_samples] == [True, True, False]
-    assert [sample.hpt_route.missing_tau for sample in queued_samples] == [False, False, True]
-    assert all(isinstance(sample.full_batch, HptSftPayload) for sample in queued_samples[:2])
-    assert isinstance(queued_samples[2].full_batch, DataProto)
+    assert [sample.hpt_route.is_sft for sample in queued_samples] == [True, False, True, False]
+    assert [sample.hpt_route.missing_tau for sample in queued_samples] == [False, True, False, True]
+    assert isinstance(queued_samples[0].full_batch, HptSftPayload)
+    assert isinstance(queued_samples[1].full_batch, DataProto)
+    assert isinstance(queued_samples[2].full_batch, HptSftPayload)
+    assert isinstance(queued_samples[3].full_batch, DataProto)
 
     queue_client.read_index = 0
-    batch = await _trainer_get_batch(config, _TinyChatTokenizer(), queue_client, required_samples=3)
+    batch = await _trainer_get_batch(config, _TinyChatTokenizer(), queue_client, required_samples=4)
 
     batch.check_consistency()
-    assert len(batch) == 6
-    assert batch.batch["hpt_is_sft"].tolist() == [True, True, False, False, False, False]
+    assert len(batch) == 10
+    assert batch.batch["hpt_is_sft"].tolist() == [
+        True,
+        False,
+        False,
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
     assert batch.non_tensor_batch["prompt_uid"].tolist() == [
         "tau_smoke_spreadsheet_bold_header_1_2",
+        "qwen37_tau_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_missing:spreadsheet_annual_change_rate_1_2",
         "tau_smoke_spreadsheet_calculate_product_prices_1_2",
-        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
-        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
-        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
-        "qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2",
+        "qwen37_tau_missing:spreadsheet_bgcolor_column_1_2",
+        "qwen37_tau_missing:spreadsheet_bgcolor_column_1_2",
+        "qwen37_tau_missing:spreadsheet_bgcolor_column_1_2",
+        "qwen37_tau_missing:spreadsheet_bgcolor_column_1_2",
     ]
-    assert batch.non_tensor_batch["hpt_missing_tau"].tolist() == [False, False, True, True, True, True]
+    assert batch.non_tensor_batch["hpt_missing_tau"].tolist() == [
+        False,
+        True,
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+    ]
     assert batch.non_tensor_batch["uid"].tolist() == [
         "sft_uid_tau_smoke_spreadsheet_bold_header_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_annual_change_rate_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_annual_change_rate_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_annual_change_rate_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_annual_change_rate_1_2",
         "sft_uid_tau_smoke_spreadsheet_calculate_product_prices_1_2",
-        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
-        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
-        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
-        "uid_qwen37_tau_smoke_missing_spreadsheet_annual_change_rate_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_bgcolor_column_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_bgcolor_column_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_bgcolor_column_1_2",
+        "uid_qwen37_tau_missing_spreadsheet_bgcolor_column_1_2",
     ]
-    assert batch.batch["hpt_seq_weight"].tolist() == pytest.approx([1.0, 1.0, 0.25, 0.25, 0.25, 0.25])
-    assert batch.batch["hpt_loss_denominator"].tolist() == pytest.approx([3.0] * 6)
-    assert torch.count_nonzero(batch.batch["rollout_log_probs"][:2]).item() == 0
-    assert batch.batch["rm_scores"][:2].sum(dim=-1).tolist() == pytest.approx([1.0, 1.0])
-    assert batch.batch["rm_scores"][2:].sum(dim=-1).tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4])
+    assert batch.batch["hpt_seq_weight"].tolist() == pytest.approx(
+        [1.0, 0.25, 0.25, 0.25, 0.25, 1.0, 0.25, 0.25, 0.25, 0.25]
+    )
+    assert batch.batch["hpt_loss_denominator"].tolist() == pytest.approx([4.0] * 10)
+    assert torch.count_nonzero(batch.batch["rollout_log_probs"][0]).item() == 0
+    assert torch.count_nonzero(batch.batch["rollout_log_probs"][5]).item() == 0
+    assert batch.batch["rm_scores"][[0, 5]].sum(dim=-1).tolist() == pytest.approx([1.0, 1.0])
+    assert batch.batch["rm_scores"][1:5].sum(dim=-1).tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4])
+    assert batch.batch["rm_scores"][6:10].sum(dim=-1).tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4])

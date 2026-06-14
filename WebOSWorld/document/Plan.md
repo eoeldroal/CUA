@@ -51,7 +51,7 @@ DataProto invariant:
 
 **1단계: HPT config 계약 추가**
 
-현재 상태: **HPT 1~17단계 v1 골격 구현과 CPU-side 검증은 완료**입니다. `τ*` payload/store와 `AgentLoopOutput` adapter, rollouter-side `HptRolloutGate`, trainer-side `HptBatchAssembler`, GRPO advantage 재사용 검증, HPT actor loss wrapper, branch-aware old-logprob/correction/staleness, unified prompt-level HPT parquet, smoke `τ*` 변환, offline HPT replay, 최소 monitoring, tiny real HPT smoke launcher가 들어갔습니다. 첫 tiny real run에서는 trainer-side SFT materialization까지 도달했고, Qwen reasoning/tool-call chat template split 오류와 processor-expanded multimodal tokenization 불일치를 fail-closed로 발견했습니다. 이 오류는 `HptTauToAgentLoopOutputAdapter`의 safe assistant target split, full-template reconstruction validation, processor 기반 multimodal tokenization 경로로 수정했습니다. 다음 확인은 같은 smoke launcher의 end-to-end 재실행입니다.
+현재 상태: **HPT v1 골격 구현과 real smoke 검증은 50-row mixed run까지 진행**되었습니다. `τ*` payload/store와 `AgentLoopOutput` adapter, rollouter-side `HptRolloutGate`, trainer-side `HptBatchAssembler`, GRPO advantage 재사용 검증, HPT actor loss wrapper, branch-aware old-logprob/correction/staleness, unified prompt-level HPT parquet, smoke `τ*` 변환, offline HPT replay, 최소 monitoring, tiny real HPT smoke launcher가 들어갔습니다. 첫 tiny real run에서는 trainer-side SFT materialization까지 도달했고, Qwen reasoning/tool-call chat template split 오류와 processor-expanded multimodal tokenization 불일치를 fail-closed로 발견했습니다. 이 오류는 `HptTauToAgentLoopOutputAdapter`의 safe assistant target split, full-template reconstruction validation, processor 기반 multimodal tokenization 경로로 수정했습니다. 이후 50-row smoke에서는 18개 SFT route, 32개 missing-tau RL fallback, HPT loss metric visibility, actor backward/update, checkpoint save까지 확인했습니다. 현재 남은 핵심 확인은 sample budget clean stop, overlong `τ*` response budget guard, RL branch가 실제 non-zero advantage를 갖는 mixed-success prompt smoke입니다.
 
 새 config block을 둡니다.
 
@@ -849,10 +849,11 @@ mixed batch:
 
 5. Offline replay가 통과한 뒤에만 tiny real HPT run을 수행합니다.
 
-첫 run은 학습 성능 검증이 아니라 HPT 경로 검증입니다.
+첫 run은 학습 성능 검증이 아니라 HPT 경로 검증입니다. 초기 1-step smoke에서는 시간을 줄이기 위해 turn budget을 5로 낮췄고, 이후 expanded smoke에서는 실제 trajectory 여유와 HPT metric visibility를 확인하기 위해 30으로 늘렸습니다.
 
 ```text
-WEBGYM_HPT_DATASET_DIR=data/webgym_hpt_smoke
+initial 1-step smoke:
+WEBGYM_HPT_DATASET_DIR=data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing
 async_hpt.gamma=1.0
 actor_rollout_ref.rollout.multi_turn.max_user_turns=5
 actor_rollout_ref.rollout.multi_turn.max_assistant_turns=5
@@ -861,23 +862,32 @@ trainer.val_before_train=False
 trainer.test_freq=-1
 trainer.save_freq=-1
 trainer.logger=['console']
+
+expanded mixed smoke:
+WEBGYM_HPT_DATASET_DIR=data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing
+async_hpt.gamma=1.0
+actor_rollout_ref.rollout.multi_turn.max_user_turns=30
+actor_rollout_ref.rollout.multi_turn.max_assistant_turns=30
+rollout.total_rollout_steps=50
+trainer.total_training_steps=50
+actor_rollout_ref.actor.optim.total_training_steps=50
 ```
 
-주의할 점은 `gamma=1.0`이어도 현재 fully async 구조에서는 gate가 generation 이후 score를 보고 SFT route를 선택한다는 점입니다. 따라서 tiny real HPT run은 여전히 Surfgym/WebOSGym rollout과 rollout model server가 필요합니다. 이 때문에 real run은 가장 마지막 확인 단계로 두고, parquet 변환과 HPT offline replay를 먼저 통과시킵니다. 단, smoke launcher는 학습 성능이 아니라 코드 경로 검증이 목적이므로 per-trajectory turn budget을 `max_user_turns=5`, `max_assistant_turns=5`로 낮춰 테스트 시간을 줄입니다. 일반 HPT/RL launcher의 60-turn 설정은 그대로 둡니다.
+주의할 점은 `gamma=1.0`이어도 현재 fully async 구조에서는 gate가 generation 이후 score를 보고 SFT route를 선택한다는 점입니다. 따라서 tiny real HPT run은 여전히 Surfgym/WebOSGym rollout과 rollout model server가 필요합니다. 이 때문에 real run은 가장 마지막 확인 단계로 두고, parquet 변환과 HPT offline replay를 먼저 통과시킵니다. 일반 HPT/RL launcher의 60-turn 설정은 그대로 둡니다.
 
 15단계 구현 완료 사항:
 
 - `HptTauStore.from_parquet()`가 `tau_messages` JSON string을 `json.loads()`로 복원합니다. 빈 문자열은 missing tau로 처리하고, malformed JSON이나 list가 아닌 JSON은 invalid tau로 보고 fail closed합니다.
 - 실제 smoke 산출물은 재사용 모듈을 만들지 않고 일회성 Python 실행으로 변환했습니다. 변환 코드는 장기 유지 대상이 아니므로 파일로 남기지 않았습니다.
-- 생성된 dataset은 기존 `webgym_rl`/`webgym_hpt`와 구별되도록 아래 이름을 사용합니다.
+- 초기에는 기존 `webgym_rl`/`webgym_hpt`와 구별되는 3-row smoke dataset을 만들었습니다. 이 artifact는 이후 50-row mixed smoke dataset에 흡수되어 working tree에서는 제거했습니다. 현재 유지하는 smoke dataset은 아래 하나입니다.
 
 ```text
-data/webgym_hpt_smoke_qwen37_tau_3row/
+data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/
   train.parquet
   val.parquet
 ```
 
-- 각 split은 3개 prompt row로 구성됩니다.
+- 최신 smoke dataset은 50개 train row로 구성됩니다. 18개 row는 strict accepted `tau_messages`를 갖고, 32개 row는 missing-tau fallback 검증용으로 `tau_messages=null`입니다. 대표 rows:
 
 ```text
 covered tau row:
@@ -891,26 +901,105 @@ covered tau row:
   tau_messages = JSON string
 
 missing tau fallback row:
-  prompt_uid = qwen37_tau_smoke_missing:spreadsheet_annual_change_rate_1_2
+  prompt_uid = qwen37_tau_missing:spreadsheet_annual_change_rate_1_2
   task_id = spreadsheet_annual_change_rate_1_2
   tau_messages = null
 ```
 
-- pandas readback, `HptTauStore.from_parquet()`, `HptSftPayload`, `HptTauToAgentLoopOutputAdapter` 검증을 수행했습니다. 두 covered row는 store에 등록되고, missing row는 등록되지 않습니다. Adapter 기준 supervised mask token과 image payload도 생성됩니다.
+- pandas readback, `HptTauStore.from_parquet()`, `HptSftPayload`, `HptTauToAgentLoopOutputAdapter` 검증을 수행했습니다. Covered rows는 store에 등록되고, missing rows는 등록되지 않습니다. Adapter 기준 supervised mask token과 image payload도 생성됩니다.
 
 16단계 구현 완료 사항:
 
-- [test_async_hpt_integration.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_integration.py:1)에 실제 3-row smoke parquet 기반 offline replay 테스트를 추가했습니다.
-- 테스트는 synthetic prompt fixture가 아니라 `data/webgym_hpt_smoke_qwen37_tau_3row/train.parquet`을 `RLHFDataset`과 `collate_fn`으로 읽고, `prepare_single_generation_data()`를 통해 active fully async path와 같은 prompt repeat 형태의 `RolloutSample`을 만듭니다.
+- [test_async_hpt_integration.py](/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_async_hpt_integration.py:1)에 실제 50-row smoke parquet 기반 offline replay 테스트를 추가했습니다.
+- 테스트는 synthetic prompt fixture가 아니라 `data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet`을 `RLHFDataset`과 `collate_fn`으로 읽고, 그중 deterministic subset을 골라 `prepare_single_generation_data()`를 통해 active fully async path와 같은 prompt repeat 형태의 `RolloutSample`을 만듭니다.
 - rollout model/server는 띄우지 않고, generation 결과만 realistic `DataProto`로 대체합니다. 이 fake generated payload에는 `response_mask`, `rollout_log_probs`, `rm_scores`, `extra_info[success]`, `min_global_steps`, `max_global_steps`가 들어갑니다.
-- `HptRolloutGate`는 두 covered prompt를 SFT로 라우팅하고, `tau_messages=null`인 row는 missing tau warning/metric과 함께 RL fallback으로 라우팅합니다.
+- `HptRolloutGate`는 covered prompt 두 개를 SFT로 라우팅하고, `tau_messages=null`인 missing rows 두 개는 missing tau warning/metric과 함께 RL fallback으로 라우팅합니다.
 - trainer-side `_get_samples_from_queue()`가 기존 queue payload를 읽고 `HptBatchAssembler`를 통해 SFT `HptSftPayload`와 generated RL fallback `DataProto`를 같은 mixed `DataProto`로 조립하는지 확인합니다.
 - 최종 검증은 `DataProto.check_consistency()`, `hpt_is_sft`, `hpt_seq_weight`, `hpt_loss_denominator`, SFT dummy `rollout_log_probs`, SFT pseudo `rm_scores`, missing tau metadata, `prompt_uid`/runtime `uid` 분리를 포함합니다.
 - 첫 실행에서 실제 smoke `τ*`의 WebOS system prompt와 reasoning이 기존 tiny materializer budget보다 길다는 점이 드러났습니다. 테스트는 HPT launcher의 긴 sequence 전제를 반영해 `prompt_length=4096`, `response_length=2048`로 설정합니다.
 - 첫 tiny real HPT run에서는 4개 `RolloutSample` 수집 뒤 trainer-side batch assembly에서 SFT route materialization까지 도달했습니다. 여기서 두 가지 fail-closed 이슈를 잡았습니다. 첫째, Qwen generation prompt의 빈 `<think></think>` scaffold와 tau assistant의 `reasoning_content + tool_calls` serialization이 단순 prefix 관계가 아니었습니다. 이 문제는 `HptTauToAgentLoopOutputAdapter`에서 safe assistant target split을 찾고, `prompt_ids + response_ids == full chat template token ids`를 강제하는 방식으로 수정했습니다.
 - 둘째, tokenizer-only placeholder tokenization으로는 processor가 실제 이미지 token을 확장한 뒤 기대하는 `position_ids` shape와 맞지 않았습니다. 이 문제는 trainer-side `HptBatchAssembler`가 processor를 adapter에 넘기고, adapter가 processor `apply_chat_template(..., tokenize=False)`와 processor call을 통해 image-expanded `input_ids`를 기준으로 split하도록 수정했습니다.
-- 수정 후 `data/webgym_hpt_smoke_qwen37_tau_3row/train.parquet`의 covered tau row 두 개는 실제 Qwen3.5 processor 기준으로 materialize됩니다. missing tau row는 `HptTauStore`에서 등록되지 않으며, 기존 합의대로 warning/metric과 함께 RL fallback 대상입니다.
-- smoke launcher는 per-trajectory 테스트 시간을 줄이기 위해 `actor_rollout_ref.rollout.multi_turn.max_user_turns=5`, `actor_rollout_ref.rollout.multi_turn.max_assistant_turns=5`를 사용합니다. 이 변경은 smoke 전용이며, 일반 RL/HPT launcher에는 적용하지 않습니다.
+- 수정 후 `data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet`의 대표 covered tau row 두 개는 실제 Qwen3.5 processor 기준으로 materialize됩니다. Missing tau rows는 `HptTauStore`에서 등록되지 않으며, 기존 합의대로 warning/metric과 함께 RL fallback 대상입니다.
+- 초기 1-step smoke에서는 per-trajectory 테스트 시간을 줄이기 위해 `actor_rollout_ref.rollout.multi_turn.max_user_turns=5`, `actor_rollout_ref.rollout.multi_turn.max_assistant_turns=5`를 사용했습니다. 이후 expanded smoke에서는 실제 trajectory 여유를 보기 위해 smoke 전용 launcher를 `max_user_turns=30`, `max_assistant_turns=30`으로 되돌렸습니다. 두 변경 모두 smoke 전용이며, 일반 RL/HPT launcher에는 적용하지 않습니다.
+
+17단계 real smoke 재실행 결과:
+
+```text
+log:
+  logs/nohup/smoke_hpt.log
+
+rollout dump:
+  logs/rollout_data/smoke_qwen35_webgym_fully_async_hpt_tool_veomni_20260614_015834/1.jsonl
+
+route summary:
+  hpt/num_sft_routed = 2
+  hpt/num_rl_routed = 2
+  hpt/missing_tau_count = 2
+
+assembled batch:
+  RolloutSample objects = 4
+  rows = 18
+  composition = 2 SFT singleton rows + 2 RL rollout groups * 8 rows
+  multi_modal_image_count = 98
+  multi_modal_tensor_mib = 4685.63
+```
+
+확인된 내용:
+
+- `Traceback`, `RuntimeError`, `ValueError`, `shape mismatch`, `CUDA out of memory`는 발생하지 않았습니다.
+- SFT row는 `uid=sft_uid_*`, `score=1.0`, `web_osgym_env_reward_score=None` 형태로 dump됩니다. 두 SFT row의 `index`는 각각 `tau_smoke_spreadsheet_bold_header_1_2`, `tau_smoke_spreadsheet_calculate_product_prices_1_2`입니다.
+- SFT row output에는 teacher reasoning, structured tool call, screenshot context image placeholders, final `DONE`이 포함됩니다. 즉 단순 dummy row가 아니라 `τ*` transcript가 Qwen chat template과 processor를 거쳐 learner batch에 들어갔습니다.
+- RL fallback row는 `uid_sample_*` group으로 8개씩 묶이고, `web_osgym_env_reward_score=0.0`, `web_osgym_termination_reason`이 기록됩니다. missing tau row는 설계대로 warning/metric을 남기고 RL route로 들어갔습니다.
+- `global_steps: 1`은 `fit_step()`에서 `_fit_update_actor()` 이후 `_fit_update_local_step()`이 호출되며 출력됩니다. 따라서 이번 smoke는 단순 batch assembly가 아니라 actor update 1 step까지 통과한 것으로 봅니다.
+
+18단계 expanded mixed smoke 결과:
+
+```text
+dataset:
+  /NHNHOME/OSWorld/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet
+  /NHNHOME/OSWorld/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/val.parquet
+
+log:
+  /NHNHOME/OSWorld/logs/nohup/smoke_hpt.log
+
+rollout dump:
+  /NHNHOME/OSWorld/logs/rollout_data/smoke_qwen35_webgym_fully_async_hpt_tool_veomni_20260614_051106
+
+wandb:
+  https://wandb.ai/eoeldroal-sogang-university/HPT_smoke/runs/963aw0o2
+
+checkpoint:
+  /NHNHOME/OSWorld/checkpoints/HPT_smoke/smoke_qwen35_0_8b_hpt_webgym_qwen37_tau_mixed_50_c12_missing/global_step_6
+```
+
+실행 설정은 smoke 전용으로 `max_user_turns=30`, `max_assistant_turns=30`, `rollout.total_rollout_steps=50`, `trainer.total_training_steps=50`, `actor_rollout_ref.actor.optim.total_training_steps=50`까지 늘렸습니다. 데이터셋은 18개 strict accepted `τ*` row와 32개 complexity 1-2 missing-tau fallback row로 구성했습니다.
+
+최종 rollouter route count는 데이터셋 coverage와 정확히 맞았습니다.
+
+```text
+count/total_generated_samples = 50
+hpt/num_sft_routed = 18
+hpt/num_rl_routed = 32
+hpt/missing_tau_count = 32
+```
+
+trainer는 `ppo_mini_batch_size=4`, `require_batches=1`이므로 `required_samples=4` 단위로 소비합니다. 이번 설정은 `50 % 4 != 0`이라 50개 중 48개 `RolloutSample`이 학습에 들어갔고, 마지막 2개는 queue 종료 시점에 `Collected 2/4 samples` 상태로 남았습니다. 이는 crash가 아니라 sample budget mismatch입니다. dump line count 기준으로 18개 SFT singleton row와 30개 RL rollout group이 실제 actor update에 들어갔습니다. 남은 2개는 missing-tau RL fallback group입니다.
+
+확인된 HPT 핵심 동작:
+
+- SFT route, `τ*` materialization, mixed `DataProto` assembly, actor loss, backward, checkpoint save가 모두 통과했습니다.
+- `hpt/old_logprob_from_rollout=1.0`으로 RL old logprob anchor는 rollout logprob을 사용했습니다.
+- `rollout_corr/hpt_sft_excluded_rows`와 `rollout_corr/hpt_rl_rows`가 batch composition과 맞게 찍혀 SFT row가 rollout correction/staleness filter에서 제외되는 경로를 확인했습니다.
+- `actor/hpt/sft_loss_component`, `actor/hpt/rl_loss_component`, `actor/hpt/sft_response_token_count`, `actor/hpt/sft_nll`이 wandb/log에 실제 노출되었습니다. `sft_loss_component`가 음수인 것은 PPO-style objective가 `-advantage * ratio` 형태이기 때문이고, positive NLL은 `actor/hpt/sft_nll`에서 별도로 관찰합니다.
+- RL row의 runtime `uid` grouping은 유지되었습니다. dump 검수 기준 RL group은 `uid_sample_*` 하나당 8 row씩 묶였습니다.
+
+주의할 점:
+
+- RL-only batch에서 `actor/hpt/rl_loss_component=0`, `actor/loss=0`, `grad_norm=0`이 자주 나타났습니다. dump를 보면 같은 prompt의 8개 rollout reward가 모두 0 또는 모두 1인 경우가 많아 GRPO group-relative advantage가 0이 된 결과입니다. uid grouping bug로 보지는 않습니다. RL branch gradient smoke를 보려면 같은 prompt group 안에서 success/failure가 섞이는 task를 별도로 잡아야 합니다.
+- `response_length/max=66990`이 관찰되어 일부 SFT `τ*` response가 현재 `data.max_response_length=51200`보다 깁니다. run은 통과했지만, 이 상태를 장기 run에 그대로 두면 memory/contract 리스크가 큽니다. 다음 단계에서는 accepted `τ*`에 대한 processor 기준 length preflight를 추가하고, max length를 명시적으로 늘리거나 overlong `τ*`를 제외해야 합니다.
+- `score/env:nan`은 SFT row에 env reward가 없어서 생기는 metric hygiene 문제입니다. 학습 실패는 아니지만 분석 로그에서는 RL-only env score와 HPT mixed score를 분리해 보는 편이 낫습니다.
+- Qwen3.5-0.8B rollout에서 malformed tool call, unknown tool name warning이 많이 발생했습니다. 이는 HPT path보다는 작은 smoke 모델의 rollout 품질 문제에 가깝지만, RL reward 품질과 로그 해석에는 영향을 줍니다.
+- clean-stop smoke는 `rollout.total_rollout_steps`를 `required_samples=4`의 배수인 48 또는 52로 맞춰야 합니다.
 
 **구현 순서**
 
@@ -930,8 +1019,10 @@ missing tau fallback row:
 14. 완료: 최소 HPT monitoring 추가
 15. 완료: smoke `τ*` JSONL을 JSON string `tau_messages` column을 가진 3-row unified HPT parquet으로 변환
 16. 완료: smoke HPT parquet 기반 offline HPT replay 테스트
-17. 진행 중: tiny real HPT run용 smoke launcher 추가. 첫 실행에서 trainer-side SFT materialization fail-closed를 통해 Qwen reasoning/tool-call split 문제와 processor-expanded multimodal tokenization mismatch를 발견했고, adapter safe split, full-template reconstruction validation, processor 기반 tokenization 경로를 추가했습니다. smoke launcher는 재실행 시간을 줄이기 위해 per-trajectory turn budget을 5로 낮췄습니다. 다음은 Surfgym/WebOSGym을 띄운 상태에서 같은 smoke run을 재실행해 end-to-end learner step까지 확인하는 것입니다.
-18. 다음: 장기 RL run 안정성 검증
+17. 완료: tiny real HPT run용 smoke launcher 추가 및 1-step learner path 검증. 첫 실행에서 trainer-side SFT materialization fail-closed를 통해 Qwen reasoning/tool-call split 문제와 processor-expanded multimodal tokenization mismatch를 발견했고, adapter safe split, full-template reconstruction validation, processor 기반 tokenization 경로를 추가했습니다. 재실행에서는 2 SFT rows + 16 RL fallback rows mixed batch가 actor update 1 step까지 통과했습니다.
+18. 완료: 50-row expanded mixed smoke 검증. 18개 strict accepted `τ*` row와 32개 missing-tau fallback row를 가진 unified HPT parquet으로 real run을 수행했고, route count, mixed assembly, SFT loss metric visibility, rollout-correction SFT exclusion, actor backward/update, checkpoint save를 확인했습니다. 단 `rollout.total_rollout_steps=50`이 `required_samples=4`의 배수가 아니라 48개 sample만 학습되고 마지막 2개 RL fallback sample은 queue 종료 시점에 남았습니다.
+19. 다음: smoke clean-stop과 budget guard 정리. `rollout.total_rollout_steps`를 48 또는 52처럼 `required_samples`의 배수로 맞추고, accepted `τ*`의 processor 기준 response length/image budget preflight를 추가합니다. 현재 일부 SFT row가 `data.max_response_length=51200`보다 길어 장기 run 전에 명시적인 accept/reject 또는 max length 조정 기준이 필요합니다.
+20. 다음: RL branch gradient smoke와 장기 RL run 안정성 검증. 현재 RL-only batch의 zero loss는 같은 prompt group 내 reward가 모두 같아 GRPO advantage가 0이 된 결과로 보입니다. RL branch까지 non-zero gradient를 확인하려면 같은 `rollout.n=8` group 안에 success/failure가 섞이는 prompt를 smoke set에 포함해야 합니다.
 
 이 순서가 좋은 이유는 앞 단계가 뒤 단계의 입력 계약을 고정하기 때문입니다. 특히 `τ*` materialized row와 mixed batch schema가 먼저 안정되어야 loss를 제대로 만들 수 있습니다.
 
@@ -944,6 +1035,7 @@ missing tau fallback row:
   tests/experimental/fully_async_policy/test_async_hpt_gate.py \
   tests/experimental/fully_async_policy/test_async_hpt_assembler.py \
   tests/experimental/fully_async_policy/test_async_hpt_integration.py \
+  tests/experimental/fully_async_policy/test_async_hpt_real_processor_materialization.py \
   tests/experimental/fully_async_policy/test_async_hpt_advantage.py \
   tests/experimental/fully_async_policy/test_async_hpt_loss.py \
   tests/experimental/fully_async_policy/test_async_hpt_monitoring.py \

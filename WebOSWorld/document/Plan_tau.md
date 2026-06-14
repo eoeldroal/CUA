@@ -42,7 +42,7 @@ prompt_uid = "webgym:tau-smoke:{split}:{task_id}:{row_index}"
 
 `tau_messages=None`인 row는 failure가 아니다. SFT route가 선택됐지만 해당 row에 `tau*`가 없을 때, warning/metric을 남기고 기존 RL rollout으로 fallback하는 경로를 검증하기 위한 row다.
 
-초기 smoke 규모:
+초기 계획 smoke 규모:
 
 ```text
 train rows: 4
@@ -50,6 +50,21 @@ val rows: 2
 tau_messages coverage:
   2-4 train rows with curated tau_messages
   at least 1 row with tau_messages=None
+```
+
+현재 expanded smoke 규모:
+
+```text
+train rows: 50
+tau_messages coverage:
+  18 rows with strict accepted tau_messages
+  32 rows with tau_messages=None from complexity 1-2 fallback tasks
+
+val rows: small held-out split for loader/config sanity
+
+dataset:
+  /NHNHOME/OSWorld/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet
+  /NHNHOME/OSWorld/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/val.parquet
 ```
 
 중요한 전제는 RL parquet의 `task_id`와 현재 실행 중인 Surfgym task file이 반드시 맞아야 한다는 점이다. 임의 synthetic task를 만들면 parquet은 만들어져도 WebOSGym server가 task를 모르는 상태가 될 수 있다.
@@ -64,6 +79,8 @@ source RL parquet:
 matching Surfgym task file:
   /NHNHOME/OSWorld/surfgym/packages/surfgym-task/src/surfgym_task/data/spreadsheet/out/augmented.jsonl
 ```
+
+Collection이나 HPT smoke를 시작하기 전에 `surfgym/scripts/config.json`의 `task_file_path`를 기준으로 실제 서버가 사용할 task file을 resolve하고, HPT parquet의 모든 `extra_info.tools_kwargs.web_osgym.create_kwargs.task_id`가 그 task file 안에 있는지 preflight로 확인한다. `config.json`만 맞고 서버가 오래된 config로 떠 있는 경우도 있으므로, 가능하면 gateway/wavepool process command line이 같은 config path를 물고 있는지도 함께 확인한다.
 
 ## Teacher And API Contract
 
@@ -318,6 +335,50 @@ training/storage view:
 
    Repair는 formatting cleanup까지만 허용한다. action/result 의미를 사람이 새로 만들어 넣으면 environment-derived `tau*` 성질이 약해진다.
 
+   Failed candidate를 재수집할 때는 collection-only teacher guidance를 제한적으로 사용할 수 있다. 목적은 Qwen3.7-Max에게 Surfgym spreadsheet evaluator가 민감하게 보는 일반적 계약을 상기시키는 것이지, 정답 action이나 cell value를 주입하는 것이 아니다.
+
+   ```text
+   allowed:
+     generic spreadsheet evaluator reminders
+     task-family-level ambiguity reminders
+     final screenshot self-check before DONE
+
+   not allowed:
+     task-specific answer leakage
+     exact target cell values copied from evaluator
+     guidance text saved into supervised tau_messages
+     broad prompt bloat that changes normal agent behavior
+   ```
+
+   이 guidance는 teacher API request의 기존 system prompt 뒤에 덧붙이고, 최종 SFT `tau_messages`에는 저장하지 않는다. 대신 candidate metadata에는 `teacher_guidance_id`와 짧은 rationale만 남긴다. 학습 시 student는 원래 WebOS prompt와 observation만 보므로, guidance가 없으면 성립하지 않는 trajectory는 reject한다.
+
+   현재 reward `0.0` 샘플 전체에서 추출된 v1 guidance theme:
+
+   ```text
+   spreadsheet_retry_precision_v1:
+     You are completing spreadsheet tasks where the final state may be checked
+     exactly. Before acting, convert the instruction into a small checklist of
+     required ranges, value types, formatting/styling properties, formulas or
+     displayed values, rounding/spacing/unit requirements, and cells that must
+     remain unchanged.
+
+     While working:
+     - Treat words such as rate, ratio, difference, format, style, fill, font,
+       numeric value, displayed text, unit, and rounding as precise requirements.
+     - Prefer stable cell-by-cell edits or clearly bounded range edits. If a
+       multi-cell paste, tab/newline entry, or menu action does not visibly work,
+       stop repeating it and switch to a simpler method.
+     - Preserve the requested value type and display form. Numeric outputs should
+       remain numeric unless text is explicitly requested; text/unit outputs
+       should match the requested spelling, spacing, and rounding.
+     - Complete every requested output range, including secondary summary or
+       derived-result ranges, before considering the task done.
+     - After each uncertain action, inspect the screenshot for actual state
+       change. If the same action has no effect twice, choose a different route.
+     - Call DONE only after the final screenshot visibly satisfies the full
+       checklist, not merely after partial progress.
+   ```
+
 6. Build unified HPT smoke parquet
 
    ```text
@@ -327,7 +388,9 @@ training/storage view:
 7. Pre-run validation
 
    ```text
-   HptTauStore.from_parquet(data/webgym_hpt_smoke/train.parquet)
+   resolve surfgym/scripts/config.json task_file_path
+   assert HPT parquet task_ids are subset of resolved Surfgym task file task_ids
+   HptTauStore.from_parquet(data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet)
    RLHFDataset -> collate_fn preserves prompt_uid and tau_messages
    HptSftPayload validates every non-null tau_messages
    HptTauToAgentLoopOutputAdapter materializes accepted tau_messages
@@ -340,7 +403,7 @@ training/storage view:
 
    ```text
    async_hpt.gamma=1.0
-   WEBGYM_HPT_DATASET_DIR=data/webgym_hpt_smoke
+   WEBGYM_HPT_DATASET_DIR=data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing
    trainer.total_epochs=1
    trainer.val_before_train=False
    trainer.test_freq=-1
@@ -358,179 +421,268 @@ training/storage view:
 
    검증 목표는 generated RL row와 SFT row의 공존, `prompt_uid`/`uid` 분리, mixed `DataProto` consistency, HPT monitoring metric 노출이다.
 
-## Generation Budget Policy
+## Budget And Sampling Policy
 
-초기 reward `0.0`은 직접적으로 max token이나 turn budget이 너무 낮아서 생긴 문제가 아니었다. 더 치명적인 원인은 collector가 기존 RL tool path의 coordinate/key normalization을 우회한 것이었다.
-
-그렇더라도 tau collection에서는 budget을 빡빡하게 잡지 않는다. 목적이 빠른 benchmark가 아니라 검수 가능한 고품질 teacher trajectory이기 때문이다.
-
-권장 기본값:
+Tau collection은 빠른 benchmark가 아니라 검수 가능한 teacher trajectory를 얻기 위한 작업이다. 따라서 기본 budget은 넉넉하게 잡되, 반복 클릭이나 무진전이 관찰되면 candidate를 reject한다.
 
 ```text
-simple spreadsheet/word smoke:
-  max_turns = 8-12
-  max_tokens = 2048
-  temperature = 0.1-0.2
+API/tool smoke:
+  max_turns = 5-8
+  max_tokens = 1024-2048
 
-curated tau collection:
-  max_turns = 16-24
+curated collection:
+  max_turns = 24
   max_tokens = 4096
   temperature = 0.1-0.2
 
-hard navigation / multi-step GUI task:
-  max_turns = 24-32
-  max_tokens = 4096 or higher if endpoint allows
+failed-candidate retry:
+  max_turns = 36
+  max_tokens = 4096
+  temperature = 0.1
+  teacher_guidance_id = spreadsheet_retry_precision_v1
 ```
 
-운영 원칙:
+`max_tokens`는 reasoning/action coupling을 보존하기 위한 budget이고, `max_turns`는 recovery 기회를 주기 위한 budget이다. 둘 다 자동 accept 기준이 아니다. `DONE`도 자동 accept가 아니며, 최종 reward와 screenshot 검수, 그리고 HPT materialization 검증이 필요하다.
 
-- `max_turns`는 충분한 복구 기회를 주기 위한 값이다. 반복 클릭/무진전이 관찰되면 candidate를 reject한다.
-- `max_tokens`는 reasoning budget이다. 너무 작으면 reasoning/action coupling이 잘리거나 action이 급해질 수 있다.
-- `DONE`은 자동 accept 조건이 아니다. 최종 reward와 screenshot 검수가 우선이다.
+Sampling은 Surfgym spreadsheet task의 `complexity` field를 1차 proxy로 사용한다. 이는 task 생성 시 `complexity = end - start`로 계산되며, 실제 UI action 수와 1:1로 같지는 않다. 현재 로컬 환경은 2.2 TiB RAM과 8 x NVIDIA B200 수준이라 high-complexity sample을 메모리 때문에 뒤로 미룰 필요는 없다. 더 중요한 제약은 Qwen3.7 teacher success rate, trajectory quality, HPT materialization correctness, API latency/cost, family bias다.
 
-현재 smoke에서는 `max_turns=5`, `max_tokens=1024`로도 simple 2 tasks가 reward `1.0`을 받았다. 이 값은 최소 smoke 검증용이며, 본격 collection 기본값으로는 더 넉넉한 budget을 쓴다.
+```text
+RL parquet high-complexity distribution:
+  complexity >= 6: 105 tasks
+  6: 37, 7: 26, 8: 17, 9: 11, 10: 7, 11: 4, 12: 2, 13: 1
 
-## Current Smoke Status
+curated v0 target:
+  complexity 6: 8-10 accepted tau*
+  complexity 7-8: 6 accepted tau*
+  complexity 9-10: 3-4 accepted tau*
+  complexity 11-13: 1-2 accepted tau*
+  complexity 1-3 anchors: 4-6 accepted tau*
+```
 
-현재까지 확인한 내용:
+Task selection should balance complexity and family coverage. High-complexity candidates are concentrated around `calculate_revenue`, `calculate_profit`, `recognize_pass_fail`, `calculate_total`, `manager_lookup`, and `table_create`.
 
-1. DashScope OpenAI-compatible endpoint와 `qwen3.7-max-2026-06-08` 호출이 동작한다.
-2. 응답 message에 `reasoning_content`가 노출된다.
-3. Tool-call 응답도 `finish_reason="tool_calls"` 형태로 정상 반환된다.
-4. RL parquet은 spreadsheet task 647개이며, word task file과의 교집합은 0개였다.
-5. Spreadsheet task file로 Surfgym gateway/wavepool/fixture를 다시 띄운 뒤 RL parquet task 2개로 live smoke를 수행했다.
+## Current Artifacts And Results
 
-최종 live smoke 결과:
+API connectivity, reasoning capture, and tool-call shape have been verified against `qwen3.7-max-2026-06-08`. The live Surfgym task file for the current RL parquet is spreadsheet, not word:
+
+```text
+source RL parquet:
+  /NHNHOME/OSWorld/data/webgym_rl/train.parquet
+
+resolved Surfgym task file:
+  /NHNHOME/OSWorld/surfgym/packages/surfgym-task/src/surfgym_task/data/spreadsheet/out/augmented.jsonl
+```
+
+Initial smoke produced two accepted tau* rows and one missing-tau fallback row. That small 3-row parquet has now been superseded by the expanded mixed smoke dataset and removed from the working tree.
+
+```text
+raw smoke:
+  /NHNHOME/OSWorld/.tmp/qwen37_tau_smoke_rl_parquet_20260613/tau_trajectories.jsonl
+
+retained unified smoke parquet:
+  /NHNHOME/OSWorld/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet
+  /NHNHOME/OSWorld/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/val.parquet
+
+covered tau rows:
+  tau_smoke_spreadsheet_bold_header_1_2
+  tau_smoke_spreadsheet_calculate_product_prices_1_2
+
+representative missing tau fallback rows:
+  qwen37_tau_missing:spreadsheet_annual_change_rate_1_2
+  qwen37_tau_missing:spreadsheet_bgcolor_column_1_2
+```
+
+`tau_messages` is stored as a JSON string column, not a pyarrow nested column. This avoids fragile nested schemas for mixed `content` shapes and structured `tool_calls.function.arguments`; `HptTauStore.from_parquet()` decodes it at load time and treats null/empty values as missing tau.
+
+The first HPT smoke reached actor update with mixed SFT/RL rows:
+
+```text
+launcher:
+  WebOSWorld/run_smoke_qwen35_webgym_fully_async_hpt_tool_veomni.sh
+
+rollout dump:
+  logs/rollout_data/smoke_qwen35_webgym_fully_async_hpt_tool_veomni_20260614_015834/1.jsonl
+
+route summary:
+  hpt/num_sft_routed = 2
+  hpt/num_rl_routed = 2
+  hpt/missing_tau_count = 2
+
+assembled batch:
+  rows = 18
+  composition = 2 SFT singleton rows + 2 RL rollout groups * 8 rows
+  multi_modal_image_count = 98
+  multi_modal_tensor_mib = 4685.63
+```
+
+No `DataProto` consistency error, shape mismatch, CUDA OOM, or materialization exception appeared in the 1-step smoke path. At this first 1-step stage, HPT loss scalar visibility was still pending because the run stopped after the first actor update before metric aggregation flushed.
+
+Expanded mixed HPT smoke was then run with all currently strict accepted tau* rows plus missing-tau fallback rows:
+
+```text
+dataset:
+  /NHNHOME/OSWorld/data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet
+
+log:
+  /NHNHOME/OSWorld/logs/nohup/smoke_hpt.log
+
+rollout dump:
+  /NHNHOME/OSWorld/logs/rollout_data/smoke_qwen35_webgym_fully_async_hpt_tool_veomni_20260614_051106
+
+wandb:
+  https://wandb.ai/eoeldroal-sogang-university/HPT_smoke/runs/963aw0o2
+
+route summary:
+  count/total_generated_samples = 50
+  hpt/num_sft_routed = 18
+  hpt/num_rl_routed = 32
+  hpt/missing_tau_count = 32
+```
+
+This validates the data-level coverage contract: every row with `tau_messages` was routed/materialized as SFT when the gate selected SFT, and every row with `tau_messages=None` produced the expected missing-tau warning/metric and fell back to RL. The trainer consumed 48 of 50 `RolloutSample`s because `required_samples=4` and `50 % 4 != 0`; the remaining 2 were RL fallback samples left at queue termination, not a materialization failure.
+
+HPT loss metric visibility is now confirmed in the expanded smoke. The run logged `actor/hpt/sft_loss_component`, `actor/hpt/rl_loss_component`, `actor/hpt/sft_response_token_count`, and `actor/hpt/sft_nll`. The SFT path also reached backward/update and checkpoint save. A new data-quality guard is needed before scaling: at least one SFT row produced `response_length/max=66990`, which is above the current smoke `data.max_response_length=51200`. Accepted tau* should therefore pass processor-based length/image-budget preflight, or be filtered/assigned a larger explicit budget before longer HPT runs.
+
+Curated v0 collection:
 
 ```text
 output:
-  /NHNHOME/OSWorld/.tmp/qwen37_tau_smoke_rl_parquet_20260613/tau_trajectories.jsonl
+  /NHNHOME/OSWorld/data/webgym_tau_assets/qwen37_curated_v0_20260614
 
-review:
-  /NHNHOME/OSWorld/.tmp/qwen37_tau_smoke_rl_parquet_20260613/review.md
+attempted:
+  25 tasks
 
-task 1:
-  task_id = spreadsheet_bold_header_1_2
-  instruction = Make A1 bold.
-  reward = 1.0
-  visual review = A1 Name is bold; toolbar bold active
+strict accepted:
+  14 tasks
 
-task 2:
-  task_id = spreadsheet_calculate_product_prices_1_2
-  instruction = Enter Average in B5.
-  reward = 1.0
-  visual review = Average is in B5; selection moved to B6
+failed or suspicious:
+  11 tasks
 ```
 
-Smoke trajectory shape:
+Strict acceptance means `reward == 1.0`, `terminated == True`, and `termination_reason == "model_done"`. The initial `spreadsheet_calculate_revenue_and_summarize_1_9` had `reward=1.0` but `terminated=False`, so it was treated as suspicious and retried.
+
+Retry with `spreadsheet_retry_precision_v1`:
 
 ```text
-system
-user
-tool(initial screenshot)
-assistant(reasoning_content + tool_call)
-tool(next screenshot)
-assistant(reasoning_content + tool_call)
-...
-assistant(reasoning_content + DONE)
+output:
+  /NHNHOME/OSWorld/data/webgym_tau_assets/qwen37_retry_precision_v1_20260614
+
+target:
+  11 failed/suspicious tasks from curated v0
+
+settings:
+  max_turns = 36
+  max_tokens = 4096
+  temperature = 0.1
+  parallel = 5
+  teacher_guidance_id = spreadsheet_retry_precision_v1
+
+jsonl completed:
+  9
+
+strict accepted:
+  4
+
+api quota failures:
+  2
 ```
 
-이 smoke 산출물은 아직 final HPT parquet으로 merge된 것이 아니다. 다음 단계는 source RL row에 `prompt_uid`와 optional `tau_messages`를 붙인 unified HPT parquet을 만드는 것이다.
+New strict accepted retry candidates:
 
-## Smoke Findings
+```text
+spreadsheet_calculate_revenue_and_summarize_1_13
+spreadsheet_calculate_revenue_and_summarize_1_9
+spreadsheet_represent_values_in_thousands_and_millions_1_7
+spreadsheet_table_create_1_8
+```
 
-1. Wrong task file
+Remaining non-accepted retry outputs:
 
-   처음 Surfgym은 word task file로 떠 있었지만 RL parquet은 spreadsheet task였다. Collection 전에는 selected `task_id`가 현재 task file에 존재하는지 assert해야 한다.
+```text
+spreadsheet_annual_change_rate_1_2       reward=0.0, model_done
+spreadsheet_bgcolor_column_1_2           reward=0.0, model_done
+spreadsheet_calculate_profit_margin_1_7  reward=0.0, model_done
+spreadsheet_calculate_profit_margin_1_9  reward=0.0, model_done
+spreadsheet_calculate_revenue_and_summarize_1_11 reward=0.0, max_turns=36
+```
 
-2. Coordinate normalization bug
+Retry tasks that failed due to provider quota, not collector logic:
 
-   Qwen teacher는 system prompt에 맞춰 1000x1000 coordinate를 낸다.
+```text
+spreadsheet_format_date_1_2
+spreadsheet_split_date_components_1_7
 
-   ```json
-   {"name": "CLICK", "arguments": {"coordinate": [59, 128]}}
-   ```
+error:
+  DashScope/OpenAI-compatible 429 insufficient_quota
+```
 
-   기존 RL path에서는 `WebOsGymTool._normalize_actions()`가 이를 screenshot/browser pixel coordinate로 변환한다. 초기 collector는 `WebOsGymClient.action()`을 직접 호출하면서 이 변환을 우회했고, 논리적으로 맞는 normalized coordinate가 서버에는 잘못된 pixel coordinate로 전달됐다.
+The retry guidance did not leak into stored SFT data:
 
-   수정 원칙:
+```text
+checked_jsonl = 9
+guidance_leaks = []
+```
 
-   ```text
-   candidate tau_messages:
-     keep normalized coordinate as teacher emitted it
+Current accepted tau* count from these two rounds is 18 strict candidates: 14 from curated v0 plus 4 retry successes.
 
-   server execution:
-     scale normalized coordinate to current screenshot pixel size
-   ```
+## Findings And Guardrails
 
-3. Key alias normalization bug
+1. Task-file alignment is mandatory. RL parquet task ids must be a subset of the task file resolved from `surfgym/scripts/config.json`; when reusing a live server, also check that gateway/wavepool were launched with the expected config.
 
-   기존 RL path는 `Return`, `return`, `enter` 등을 Playwright key name `Enter`로 정규화한다. 초기 collector는 이 경로도 우회했다.
+2. Candidate collection must preserve the distinction between storage view and API/execution view. Stored `tau_messages` are HPT-compatible transcript rows; provider API messages may need image URLs and must not include historical `reasoning_content`.
 
-   수정 원칙:
+3. Teacher guidance is collection-only. `spreadsheet_retry_precision_v1` is appended to the teacher API system prompt to improve failed-task retries, but it must not be written into final `tau_messages`. This was verified on retry outputs.
 
-   ```text
-   candidate tau_messages:
-     preserve teacher's visible tool call, e.g. key="Return"
+4. Tool execution must mirror existing RL semantics. Teacher coordinates remain normalized in saved tool calls, while server execution scales them to screenshot pixels. Key aliases such as `Return`, `return`, and `enter` are normalized to Playwright-compatible names only for execution.
 
-   server execution:
-     normalize to Playwright-compatible key, e.g. key="Enter"
-   ```
+5. Spreadsheet evaluator exactness is a real failure mode. Some reward-0 candidates were semantically close but failed due to value type, display precision, fill-vs-font styling, or partial completion. Reward alone is not enough; accepted tau* still needs screenshot/manual spot checks and materialization validation.
 
-4. API view and storage view differ
+6. Provider quota is now a practical collection bottleneck. Retry failures for `spreadsheet_format_date_1_2` and `spreadsheet_split_date_components_1_7` were API `429 insufficient_quota`, not environment or collector failures.
 
-   저장용 `tau_messages`는 HPT-compatible transcript다. API request messages는 provider-compatible input이다. 이 둘을 혼동하면 collection은 성공해도 HPT materialization이 깨지거나, 반대로 transcript는 좋아 보여도 environment execution이 실제 RL path와 달라진다.
+7. Accepted tau* must pass processor-based budget preflight before longer HPT runs. The expanded smoke proved the path works, but also showed an overlong SFT response (`response_length/max=66990`) relative to the current `data.max_response_length=51200`. This should be handled explicitly by filtering, truncation rejection, or a larger configured budget; it should not remain an accidental side effect of dynamic materialization.
+
+8. RL branch gradient requires a mixed-success prompt group. In the expanded smoke, RL-only batches often had zero actor loss because all 8 rollouts for a prompt had identical reward, making GRPO advantage zero. This is not a tau* collection failure, but future smoke data should include at least one prompt where `rollout.n=8` produces mixed success/failure if the goal is to observe non-zero RL gradients.
 
 ## Candidate Record
 
-Candidate JSONL에는 검수와 재현에 필요한 metadata만 남긴다. API key, cookies, secrets, credential이 포함된 full path, private screenshot payload는 기록하지 않는다.
+Candidate JSONL에는 검수와 재현에 필요한 최소 정보만 남긴다. API key, cookies, secrets, credential, raw provider response는 기록하지 않는다. Screenshot은 local image path로만 참조한다.
 
 ```json
 {
   "prompt_uid": "...",
   "task_id": "...",
-  "source_split": "train",
-  "source_index": 0,
-  "model": "qwen3.7-max-2026-06-08",
-  "base_url": "workspace-compatible-endpoint",
-  "messages": [],
-  "assistant_reasoning": [],
-  "raw_model_responses": [],
+  "instruction": "...",
+  "request_id": 123,
+  "tau_messages": [],
   "actions": [],
-  "observations": [],
   "reward": null,
-  "status": "candidate"
+  "terminated": false,
+  "termination_reason": null
 }
 ```
 
+`teacher_guidance_id`는 collection metadata로만 다룬다. 최종 `tau_messages` 안에 guidance text가 들어가면 실패로 본다.
+
 ## Known Risks
 
-1. Tool-call serialization may not match the student Qwen3.5 chat template.
-   - Mitigation: validate accepted `tau_messages` through `HptTauToAgentLoopOutputAdapter` before collecting many samples.
-
-2. Qwen3.7-Max endpoint/model id may differ by workspace or region.
-   - Mitigation: API connectivity smoke before WebOSGym rollout.
-
-3. RL parquet task set and running Surfgym task file can diverge.
-   - Mitigation: assert selected `task_id` exists in the running task file.
-
-4. Collector action execution can diverge from existing RL tool semantics.
-   - Mitigation: execution adapter must mirror normalized coordinates, key aliases, mouse defaults, and bundled action behavior. Tests should assert server payload shape, not only saved `tau_messages`.
-
-5. Candidate trajectories may be plausible but not environment-derived.
-   - Mitigation: only accept trajectories produced by actual `state -> action -> next state` execution.
-
-6. `DASHSCAPE_API_KEY` typo can cause confusion with official `DASHSCOPE_API_KEY`.
-   - Mitigation: support both names locally, document `DASHSCOPE_API_KEY` as canonical.
-
-7. Multimodal tau storage can pass collection but fail training materialization.
+1. Tool-call serialization may drift from the student Qwen3.5 chat template.
    - Mitigation: every accepted sample must pass `HptSftPayload -> HptTauToAgentLoopOutputAdapter -> AgentLoopOutput/DataProto` validation before scaling.
+   - Current regression coverage loads the local Qwen3.5 processor and verifies processor-expanded multimodal materialization through `AgentLoopWorker.materialize_raw_outputs_sync()`.
+
+2. API quota can interrupt collection mid-run.
+   - Mitigation: treat `429 insufficient_quota` as retry-later, not as a bad trajectory. Keep per-task output directories isolated so successful candidates survive partial runs.
+
+3. Some reward-0 failures are teacher competence/evaluator-contract failures, not budget failures.
+   - Mitigation: do not keep retrying blindly. Use final screenshot review and task-family analysis before deciding whether to retry, reject, or use different generic guidance.
+
+4. Candidate trajectories may look plausible but not be environment-derived.
+   - Mitigation: only accept trajectories produced by actual `state -> action -> next state` execution, with tool observations captured after each action.
 
 ## Non-Goals For First Smoke
 
-- Large-scale teacher data generation.
-- Automatic repair of failed trajectories.
-- Training-quality tau* coverage.
+- Unbounded large-scale teacher generation.
+- Automatic semantic repair of failed trajectories.
+- Declaring training-quality tau* coverage complete.
 - Multi-demo per prompt.
 - Changing HPT actor loss, gate, queue, or trainer logic.
 
@@ -543,4 +695,28 @@ at least one SFT-forced HPT run reaches actor update
 at least one missing tau row falls back to RL route with visible logging/metric
 no DataProto consistency error appears in the smoke path
 no OpenAI/DashScope key confusion is introduced
+```
+
+현재 달성 상태:
+
+```text
+done:
+  small unified HPT parquet exists
+  expanded 50-row unified HPT parquet exists
+  covered tau rows materialize through real Qwen processor
+  SFT route reaches actor update in real smoke
+  missing tau row falls back to RL route with visible log/metric
+  no DataProto/shape/OOM error in the 1-step smoke path
+  no DataProto/shape/OOM error in the expanded 50-row smoke path
+  HPT loss scalar visibility is confirmed in logger/wandb
+  retry guidance is applied only to teacher API system prompt
+  retry guidance does not leak into stored tau_messages
+  18 strict accepted tau* candidates are available across current collection rounds
+
+pending:
+  clean smoke termination with matched step/sample budget, e.g. total rollout samples divisible by required_samples=4
+  processor-based tau* response length and image budget preflight before longer runs
+  RL branch gradient smoke with at least one mixed-success rollout group
+  retry quota-failed tasks after API quota recovers
+  longer HPT run stability after overlong tau* handling is explicit
 ```

@@ -14,7 +14,7 @@ from verl.experimental.fully_async_policy.hpt_payload import HptTauStore, HptTau
 from verl.utils import hf_processor, hf_tokenizer
 
 _MODEL_PATH = Path("models/Qwen3.5-0.8B")
-_SMOKE_TRAIN_PARQUET = Path("data/webgym_hpt_smoke_qwen37_tau_3row/train.parquet")
+_SMOKE_TRAIN_PARQUET = Path("data/webgym_hpt_smoke_qwen37_tau_mixed_50_c12_missing/train.parquet")
 _COVERED_PROMPT_UIDS = (
     "tau_smoke_spreadsheet_bold_header_1_2",
     "tau_smoke_spreadsheet_calculate_product_prices_1_2",

@@ -1,15 +1,6 @@
 #!/usr/bin/env bash
 set -xeuo pipefail
 
-# Draft launcher for the base async HPT profile.
-#
-# This intentionally stays close to run_qwen35_webgym_fully_async_rl_tool_veomni.sh.
-# The comments below call out only the places where this draft changes the
-# regular fully-async RL profile or introduces HPT-specific contract arguments.
-#
-# This is still a contract sketch for implementation work:
-# async_hpt.* config and the HPT actor-loss wrapper must exist before this is runnable.
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERL_ROOT="${VERL_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 cd "${VERL_ROOT}"
@@ -69,6 +60,7 @@ HPT_CONFIG_ARGS=(
     #   success_threshold=0.0
     #   fail_on_missing_tau=false
     async_hpt.enabled=True
+    async_hpt.gamma=0.0
     "async_hpt.tau_dataset_path=${WEBGYM_HPT_DATASET_DIR}/train.parquet"
     async_hpt.tau_messages_key=tau_messages
 )
