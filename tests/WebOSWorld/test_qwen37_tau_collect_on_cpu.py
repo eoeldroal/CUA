@@ -206,3 +206,49 @@ def test_collector_builds_tau_messages_from_realistic_start_action_reward_flow()
     assert qwen_client.requests[0]["messages"][1]["content"][1]["type"] == "image_url"
     assert qwen_client.requests[1]["messages"][-1]["content"][1]["type"] == "image_url"
     assert "reasoning_content" not in qwen_client.requests[1]["messages"][2]
+
+
+def test_teacher_guidance_extends_api_system_prompt_without_polluting_tau_messages():
+    qwen_client = _FakeQwenClient()
+    webgym_client = _FakeWebGymClient()
+    collector = Qwen37WebGymTauCollector(
+        qwen_client=qwen_client,
+        webgym_client=webgym_client,
+        system_prompt="Use tools.",
+        teacher_guidance="Teacher-only spreadsheet precision guidance.",
+        tool_schemas=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "CLICK",
+                    "description": "Click.",
+                    "parameters": {"type": "object", "properties": {}, "required": []},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "DONE",
+                    "description": "Done.",
+                    "parameters": {"type": "object", "properties": {}, "required": []},
+                },
+            },
+        ],
+        max_turns=2,
+    )
+
+    result = collector.collect_task_sync(
+        prompt_uid="spreadsheet-retry-1",
+        task_id="spreadsheet_retry_task",
+        instruction="Complete the spreadsheet.",
+        request_id=456,
+    )
+
+    assert result.tau_messages[0] == {"role": "system", "content": "Use tools."}
+    assert qwen_client.requests[0]["messages"][0] == {
+        "role": "system",
+        "content": "Use tools.\n\nTeacher-only spreadsheet precision guidance.",
+    }
+    assert qwen_client.requests[1]["messages"][0]["content"].endswith(
+        "Teacher-only spreadsheet precision guidance."
+    )

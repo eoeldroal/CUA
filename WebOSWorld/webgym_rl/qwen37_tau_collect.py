@@ -26,6 +26,31 @@ from WebOSWorld.webgym_rl.qwen37_tau_client import (
 )
 
 
+SPREADSHEET_RETRY_PRECISION_GUIDANCE = """You are completing spreadsheet tasks where the final state may be checked exactly.
+
+Before acting, convert the instruction into a small checklist of required cell ranges, value types, formatting or styling properties, formulas or displayed values, rounding, spacing, unit requirements, and cells or regions that must remain unchanged.
+
+While working:
+- Treat words such as rate, ratio, difference, format, style, fill, font, numeric value, displayed text, unit, and rounding as precise requirements.
+- Prefer stable cell-by-cell edits or clearly bounded range edits. If a multi-cell paste, tab/newline entry, or menu action does not visibly work, stop repeating it and switch to a simpler method.
+- Preserve the requested value type and display form. Numeric outputs should remain numeric unless text is explicitly requested; text or unit outputs should match the requested spelling, spacing, and rounding.
+- Complete every requested output range, including secondary summary or derived-result ranges, before considering the task done.
+- After each uncertain action, inspect the screenshot for actual state change. If the same action has no effect twice, choose a different route.
+- Call DONE only after the final screenshot visibly satisfies the full checklist, not merely after partial progress."""
+
+
+TEACHER_GUIDANCE_BY_ID = {
+    "spreadsheet_retry_precision_v1": SPREADSHEET_RETRY_PRECISION_GUIDANCE,
+}
+
+
+def append_teacher_guidance_to_system_prompt(system_prompt: str, teacher_guidance: str | None) -> str:
+    guidance = (teacher_guidance or "").strip()
+    if not guidance:
+        return system_prompt
+    return f"{system_prompt.rstrip()}\n\n{guidance}"
+
+
 def image_to_data_url(image: Image.Image, *, image_format: str = "PNG") -> str:
     buffer = BytesIO()
     image.save(buffer, format=image_format)
@@ -194,6 +219,7 @@ class Qwen37WebGymTauCollector:
         webgym_client: WebOsGymClient,
         system_prompt: str,
         tool_schemas: list[dict[str, Any]],
+        teacher_guidance: str | None = None,
         max_turns: int = 3,
         temperature: float = 0.1,
         max_tokens: int = 1024,
@@ -203,6 +229,7 @@ class Qwen37WebGymTauCollector:
         self.qwen_client = qwen_client
         self.webgym_client = webgym_client
         self.system_prompt = system_prompt
+        self.api_system_prompt = append_teacher_guidance_to_system_prompt(system_prompt, teacher_guidance)
         self.tool_schemas = tool_schemas
         self.max_turns = int(max_turns)
         self.temperature = float(temperature)
@@ -237,7 +264,7 @@ class Qwen37WebGymTauCollector:
             tau_tool_observation_message(getattr(start_response, "text", None), initial_image_ref),
         ]
         api_messages = [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": self.api_system_prompt},
             {
                 "role": "user",
                 "content": api_observation_content(
@@ -503,6 +530,12 @@ def main() -> None:
     parser.add_argument("--max-turns", type=int, default=3)
     parser.add_argument("--temperature", type=float, default=0.1)
     parser.add_argument("--max-tokens", type=int, default=1024)
+    parser.add_argument(
+        "--teacher-guidance-id",
+        choices=sorted(TEACHER_GUIDANCE_BY_ID),
+        default=None,
+        help="Append collection-only teacher guidance to the API system prompt. It is not saved in tau_messages.",
+    )
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -515,6 +548,7 @@ def main() -> None:
         webgym_client=webgym_client,
         system_prompt=Path(args.system_prompt_path).read_text(encoding="utf-8"),
         tool_schemas=load_tool_schemas(args.tool_config),
+        teacher_guidance=TEACHER_GUIDANCE_BY_ID.get(args.teacher_guidance_id),
         max_turns=args.max_turns,
         temperature=args.temperature,
         max_tokens=args.max_tokens,
