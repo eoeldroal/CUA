@@ -225,12 +225,14 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self.require_batches = config.async_training.require_batches
         self.required_samples = config.actor_rollout_ref.actor.ppo_mini_batch_size * self.require_batches
         self.max_required_samples = None
+        self.max_completed_samples = None
         self.max_concurrent_samples = None
         # queue size
         self.max_queue_size = None
 
         # Statistics
         self.total_generated_samples = 0
+        self.completed_samples = 0
         self.staleness_samples = 0
         self.dropped_stale_samples = 0
         self.timeout_dropped_samples = 0
@@ -282,18 +284,38 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 self.total_rollout_steps
                 / (self.required_samples * self.config.async_training.trigger_parameter_sync_step)
             )
+            configured_completed_samples = self.config.async_training.get("max_completed_prompt_groups", None)
+            if configured_completed_samples is None:
+                self.max_completed_samples = self.max_required_samples
+            else:
+                self.max_completed_samples = int(configured_completed_samples)
+                if self.max_completed_samples <= 0:
+                    raise ValueError(
+                        "async_training.max_completed_prompt_groups must be positive; "
+                        f"got {self.max_completed_samples}."
+                    )
 
-            max_concurrent_samples_per_gpu = resolve_max_concurrent_rollout_samples_per_gpu(self.config)
-            self.max_concurrent_samples = (
-                len(self.async_rollout_manager.server_handles) * max_concurrent_samples_per_gpu
-            )
-            self.max_concurrent_samples = min(self.max_concurrent_samples, self.max_required_samples)
-            self.max_queue_size = self.max_required_samples
+            configured_inflight_samples = self.config.async_training.get("max_inflight_prompt_groups", None)
+            if configured_inflight_samples is None:
+                max_concurrent_samples_per_gpu = resolve_max_concurrent_rollout_samples_per_gpu(self.config)
+                self.max_concurrent_samples = (
+                    len(self.async_rollout_manager.server_handles) * max_concurrent_samples_per_gpu
+                )
+                self.max_concurrent_samples = min(self.max_concurrent_samples, self.max_completed_samples)
+            else:
+                self.max_concurrent_samples = int(configured_inflight_samples)
+                if self.max_concurrent_samples <= 0:
+                    raise ValueError(
+                        "async_training.max_inflight_prompt_groups must be positive; "
+                        f"got {self.max_concurrent_samples}."
+                    )
+            self.max_queue_size = self.max_completed_samples
             rollout_n = int(self.config.actor_rollout_ref.rollout.n)
 
             print(
                 f"[FullyAsyncRollouter] required_samples : {self.required_samples} "
                 f"max_required_samples: {self.max_required_samples} "
+                f"max_completed_samples: {self.max_completed_samples} "
                 f"max_queue_size: {self.max_queue_size} "
                 f"total_train_steps: {self.total_train_steps} "
                 f"total_rollout_steps: {self.total_rollout_steps} "
@@ -326,7 +348,9 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # new samples to idle replicas instead of waiting for long-tail in-flight tasks.
             self._resume_event.set()
             # every time param change, reset staleness_samples
-            self.staleness_samples = len(self.active_tasks) + await self.message_queue_client.get_queue_size()
+            queue_size = await self.message_queue_client.get_queue_size()
+            self.completed_samples = queue_size
+            self.staleness_samples = self.completed_samples
             timing_raw = {}
             rollout_version_time = max(time.time() - self.step_start_time, 1e-6)
             if self.idle_start_time > self.step_start_time:
@@ -566,7 +590,8 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                             async with self.lock:
                                 for task in actual_done:
                                     self.active_tasks.discard(task)
-                                    await task
+                            for task in actual_done:
+                                await task
                         if resume_future in done:
                             print(
                                 "[FullyAsyncRollouter][Processor] "
@@ -587,31 +612,18 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             # Get sample from appropriate queue and immediately mark task as done
             rollout_sample = await self.pending_queue.get()
             self.pending_queue.task_done()
-            self.staleness_samples += 1
 
             if rollout_sample is None:
                 print(
                     "[FullyAsyncRollouter][Processor] Received end signal, waiting for remaining tasks to complete..."
                 )
                 while self.active_tasks:
-                    async with self.lock:
-                        if self.active_tasks:
-                            done_tasks, self.active_tasks = await asyncio.wait(
-                                self.active_tasks, return_when=asyncio.FIRST_COMPLETED
-                            )
-                            for task in done_tasks:
-                                await task
+                    await self._wait_for_one_active_task()
                 break
 
             # Check whether the number of concurrent tasks exceeds the limit
             while len(self.active_tasks) >= self.max_concurrent_samples:
-                async with self.lock:
-                    if self.active_tasks:
-                        done_tasks, self.active_tasks = await asyncio.wait(
-                            self.active_tasks, return_when=asyncio.FIRST_COMPLETED
-                        )
-                        for task in done_tasks:
-                            await task
+                await self._wait_for_one_active_task()
 
             # Submit single sample processing
             if self.paused:
@@ -622,6 +634,24 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                     name=rollout_sample.sample_id,
                     task_set=self.active_tasks,
                 )
+
+    async def _wait_for_one_active_task(self):
+        if not self.active_tasks:
+            return
+        done_tasks, _pending_tasks = await asyncio.wait(set(self.active_tasks), return_when=asyncio.FIRST_COMPLETED)
+        async with self.lock:
+            for task in done_tasks:
+                self.active_tasks.discard(task)
+        for task in done_tasks:
+            await task
+
+    async def _reserve_completed_sample_slot(self) -> bool:
+        async with self.lock:
+            if self.completed_samples >= self.max_completed_samples:
+                return False
+            self.completed_samples += 1
+            self.staleness_samples = self.completed_samples
+            return True
 
     async def _process_single_sample_streaming(self, rollout_sample: RolloutSample):
         """Process a single sample streamingly"""
@@ -652,6 +682,18 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 context_suffix = f" {context_suffix}"
             print(
                 "[FullyAsyncRollouter] Dropped infra-aborted sample group "
+                f"sample_id={rollout_sample.sample_id!r}{context_suffix} before HPT gate and queue put"
+            )
+            return
+        if not await self._reserve_completed_sample_slot():
+            self.dropped_stale_samples += 1
+            self.processed_sample_count += 1
+            log_context = _extract_rollout_sample_log_context(rollout_sample)
+            context_suffix = " ".join(f"{key}={value!r}" for key, value in log_context.items() if value is not None)
+            if context_suffix:
+                context_suffix = f" {context_suffix}"
+            print(
+                "[FullyAsyncRollouter] Dropped over-budget completed sample group "
                 f"sample_id={rollout_sample.sample_id!r}{context_suffix} before HPT gate and queue put"
             )
             return
@@ -815,12 +857,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
             return True
 
-        if self.staleness_samples >= self.max_required_samples:
+        if self.completed_samples >= self.max_completed_samples:
             if not self.paused:
                 print(
                     "[FullyAsyncRollouter][ShouldPause] "
                     f"due to "
-                    f"staleness_samples {self.staleness_samples} >= max_required_samples {self.max_required_samples} "
+                    f"completed_samples {self.completed_samples} >= max_completed_samples {self.max_completed_samples} "
                 )
             return True
 
@@ -836,11 +878,13 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "monitor/queue/mq_queue_size": queue_stats["queue_size"],
             # counting stats
             "count/total_generated_samples": self.total_generated_samples,
+            "count/completed_samples": self.completed_samples,
             "count/staleness_samples": self.staleness_samples,
             "count/dropped_stale_samples": self.dropped_stale_samples,
             "count/timeout_dropped_samples": self.timeout_dropped_samples,
             # static stats
             "static/max_required_samples": self.max_required_samples,
+            "static/max_completed_samples": self.max_completed_samples,
             "static/required_samples": self.required_samples,
             "static/staleness_threshold": self.staleness_threshold,
             "static/max_queue_size": self.max_queue_size,

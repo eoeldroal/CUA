@@ -1,3 +1,4 @@
+import asyncio
 from types import SimpleNamespace
 
 import httpx
@@ -39,6 +40,12 @@ class _FakeMessageQueueClient:
         self.samples.append(sample)
         return True
 
+    async def get_statistics(self):
+        return {"queue_size": len(self.samples)}
+
+    async def get_queue_size(self):
+        return len(self.samples)
+
 
 class _FakeWrappedTimeout(Exception):
     def as_instanceof_cause(self):
@@ -51,6 +58,11 @@ class _FakeHptGate:
 
     def route_rollout_sample(self, *args, **kwargs):
         self.calls.append((args, kwargs))
+
+
+class _FakeRolloutManager:
+    def __init__(self, server_count: int):
+        self.server_handles = [object()] * server_count
 
 
 def _minimal_output() -> AgentLoopOutput:
@@ -139,6 +151,154 @@ def _generated_batch_with_infra_abort() -> DataProto:
             "infra_abort": np.array([False, True], dtype=object),
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_set_max_required_samples_preserves_legacy_caps_when_two_knobs_absent():
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.config = OmegaConf.create(
+        {
+            "async_training": {
+                "staleness_threshold": 1.0,
+                "trigger_parameter_sync_step": 2,
+            },
+            "actor_rollout_ref": {
+                "actor": {"ppo_mini_batch_size": 4},
+                "rollout": {
+                    "n": 8,
+                    "agent": {"max_concurrent_samples_per_gpu": 16},
+                },
+            },
+        }
+    )
+    rollouter.required_samples = 4
+    rollouter.staleness_threshold = 1.0
+    rollouter.total_rollout_steps = 320
+    rollouter.async_rollout_manager = _FakeRolloutManager(server_count=4)
+    rollouter.lock = asyncio.Lock()
+
+    await rollouter.set_max_required_samples()
+
+    assert rollouter.max_required_samples == 16
+    assert rollouter.max_completed_samples == 16
+    assert rollouter.max_queue_size == 16
+    assert rollouter.max_concurrent_samples == 8
+
+
+@pytest.mark.asyncio
+async def test_set_max_required_samples_allows_inflight_cap_to_exceed_completed_budget():
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.config = OmegaConf.create(
+        {
+            "async_training": {
+                "staleness_threshold": 1.0,
+                "trigger_parameter_sync_step": 2,
+                "max_inflight_prompt_groups": 32,
+                "max_completed_prompt_groups": 16,
+            },
+            "actor_rollout_ref": {
+                "actor": {"ppo_mini_batch_size": 4},
+                "rollout": {
+                    "n": 8,
+                    "agent": {"max_concurrent_samples_per_gpu": 16},
+                },
+            },
+        }
+    )
+    rollouter.required_samples = 4
+    rollouter.staleness_threshold = 1.0
+    rollouter.total_rollout_steps = 320
+    rollouter.async_rollout_manager = _FakeRolloutManager(server_count=4)
+    rollouter.lock = asyncio.Lock()
+
+    await rollouter.set_max_required_samples()
+
+    assert rollouter.max_required_samples == 16
+    assert rollouter.max_completed_samples == 16
+    assert rollouter.max_queue_size == 16
+    assert rollouter.max_concurrent_samples == 32
+
+
+@pytest.mark.asyncio
+async def test_should_pause_generation_uses_completed_budget_not_started_staleness_count():
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.message_queue_client = _FakeMessageQueueClient()
+    rollouter.max_queue_size = 16
+    rollouter.max_required_samples = 16
+    rollouter.max_completed_samples = 16
+    rollouter.completed_samples = 0
+    rollouter.staleness_samples = 999
+    rollouter.paused = False
+
+    assert await rollouter._should_pause_generation() is False
+
+    rollouter.completed_samples = 16
+    assert await rollouter._should_pause_generation() is True
+
+
+@pytest.mark.asyncio
+async def test_process_single_sample_streaming_drops_completed_group_over_budget_before_queue_put(capsys):
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.async_rollout_manager = _FakeManager(ret=_generated_batch_with_infra_abort())
+    rollouter.message_queue_client = _FakeMessageQueueClient()
+    rollouter.hpt_rollout_gate = None
+    rollouter.max_completed_samples = 1
+    rollouter.completed_samples = 1
+    rollouter.staleness_samples = 1
+    rollouter.active_tasks = set()
+    rollouter.pending_queue = asyncio.Queue()
+    rollouter.max_required_samples = 1
+    rollouter.required_samples = 1
+    rollouter.staleness_threshold = 1.0
+    rollouter.max_queue_size = 1
+    rollouter.max_concurrent_samples = 1
+    rollouter.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 2}}})
+    rollouter.total_generated_samples = 0
+    rollouter.dropped_stale_samples = 0
+    rollouter.timeout_dropped_samples = 0
+    rollouter.processed_sample_count = 0
+    rollouter.lock = asyncio.Lock()
+    sample = RolloutSample(
+        full_batch=SimpleNamespace(non_tensor_batch={"task_id": ["task-over"], "index": [9]}),
+        sample_id="sample_over_budget",
+        epoch=0,
+        rollout_status={},
+    )
+
+    await rollouter._process_single_sample_streaming(sample)
+
+    captured = capsys.readouterr()
+    assert "Dropped over-budget completed sample group" in captured.out
+    assert "sample_over_budget" in captured.out
+    assert "task-over" in captured.out
+    assert rollouter.message_queue_client.samples == []
+    assert rollouter.total_generated_samples == 0
+    assert rollouter.dropped_stale_samples == 1
+    assert rollouter.processed_sample_count == 1
+    assert rollouter.completed_samples == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_for_active_task_allows_task_to_reserve_completed_slot():
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.lock = asyncio.Lock()
+    rollouter.active_tasks = set()
+    rollouter.max_completed_samples = 1
+    rollouter.completed_samples = 0
+    rollouter.staleness_samples = 0
+
+    async def reserve_completed_slot():
+        assert await rollouter._reserve_completed_sample_slot() is True
+
+    task = asyncio.create_task(reserve_completed_slot())
+    rollouter.active_tasks.add(task)
+
+    await asyncio.wait_for(rollouter._wait_for_one_active_task(), timeout=1)
+
+    assert task.done()
+    assert rollouter.active_tasks == set()
+    assert rollouter.completed_samples == 1
+    assert rollouter.staleness_samples == 1
 
 
 @pytest.mark.asyncio

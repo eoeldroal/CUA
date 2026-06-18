@@ -1028,8 +1028,10 @@ dataset rows:
 launcher:
   WebOSWorld/run_qwen35_webgym_fully_async_hpt_tool_veomni.sh
 
-temporary async settings:
+current async settings:
   async_training.staleness_threshold=1.0
+  async_training.max_inflight_prompt_groups=32
+  async_training.max_completed_prompt_groups=16
   actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=16
 
 unchanged HPT shape:
@@ -1040,7 +1042,9 @@ unchanged HPT shape:
   async_training.require_batches=1
 ```
 
-`max_concurrent_samples_per_gpu=16`은 fully async path에서 trajectory budget으로 해석됩니다. 현재 `rollout.n=8`이므로 GPU당 prompt group 동시성은 `16 / 8 = 2`입니다. rollout GPU 4개 기준 전체 active prompt group은 8개이고, 전체 active trajectory는 64개입니다. `staleness_threshold=1.0`은 동시 실행 부담을 낮춘 상태에서 rollouter가 trainer보다 더 앞서갈 수 있는 queue/staleness 여유를 줍니다.
+2-knob rollout supply control을 도입했습니다. `async_training.max_inflight_prompt_groups=32`는 rollouter가 동시에 실행할 수 있는 global prompt group 수이고, `async_training.max_completed_prompt_groups=16`은 trainer를 기다리는 완료 prompt group budget입니다. 두 값이 명시되어 있으면 `actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=16`은 legacy fallback으로만 남습니다. 따라서 현재 HPT 런처는 완료 backlog는 16 prompt group으로 묶되, 실행 중인 prompt group은 최대 32개까지 유지해 SGLang request 공급이 더 오래 끊기지 않게 합니다.
+
+호환성 규칙은 보수적으로 두었습니다. 새 키가 없으면 기존처럼 `max_concurrent_samples_per_gpu / rollout.n * rollout_gpu_count`로 active prompt group cap을 계산하고, completed cap은 기존 `max_required_samples`를 그대로 씁니다. 새 키가 있을 때만 in-flight cap과 completed/backlog cap이 분리됩니다.
 
 중요: Web/OSGym prompt/image `windowing`은 현재 HPT 장기 실행 안정화 수단으로 사용하지 않습니다. `actor_rollout_ref.rollout.multi_turn.web_osgym_window_enable=True` 경로에는 치명적인 오류가 있는 것으로 판단하므로, 이 문제의 완화책에서 제외합니다. 따라서 입력/메모리 안정화는 기존 windowing path가 아니라 episode 길이 제한, 안전한 이미지 입력 상한, 잔여 browser/process 정리, active trajectory 수 조정으로 다룹니다. SGLang capacity 축소는 RAM/VRAM 방어용 보조 수단일 수 있지만, 아래 GPU util 병목의 핵심 해결책은 아닙니다.
 
@@ -1058,7 +1062,7 @@ max_concurrent_samples_per_gpu=16
 => active trajectory 64개
 
 prompt group 내부 8개 trajectory가 모두 끝나야 RolloutSample 반환
-+ staleness_samples 16 >= max_required_samples 16 시 pause
++ completed_samples 16 >= max_completed_prompt_groups 16 시 pause
 + WebOSGym full_accumulated_prompt가 screenshot 15-22장을 후반 generation에 계속 포함
 + 긴 multi-turn / invalid tool-call / straggler trajectory
 => SGLang generation request 공급이 burst성으로 끊김
@@ -1087,7 +1091,21 @@ max_required_samples
   = 16 prompt groups
 ```
 
-따라서 현재 run은 8 prompt group / 64 trajectory만 실제로 띄우고 있고, `staleness_samples 16 >= max_required_samples 16`에 도달하면 rollouter가 `Received pause signal, waiting for remaining tasks to return...` 상태로 들어갑니다. 이때 이미 끝난 trajectory가 많더라도 같은 prompt group의 straggler가 남아 있으면 slot이 회수되지 않고, 새 prompt group 보충도 적극적으로 일어나지 않습니다.
+이전 구현에서는 `max_required_samples`가 queue cap, active cap, staleness pause 기준을 동시에 맡았습니다. 그래서 `staleness_samples 16 >= max_required_samples 16`에 도달하면 rollouter가 `Received pause signal, waiting for remaining tasks to return...` 상태로 들어갔고, 이미 끝난 trajectory가 많더라도 같은 prompt group의 straggler가 남아 있으면 slot이 회수되지 않았습니다.
+
+현재 구현은 이 부분을 두 개의 knob으로 분리합니다.
+
+```text
+max_inflight_prompt_groups
+  동시에 실행 중인 prompt group 수 제한
+  목적: SGLang request 공급 유지
+
+max_completed_prompt_groups
+  완료되어 trainer를 기다리는 prompt group 수 제한
+  목적: queue/backlog/RAM 폭주 방지
+```
+
+started/in-flight prompt group은 더 이상 completed/staleness budget을 소모하지 않습니다. generation이 끝난 뒤, HPT gate와 queue put 직전에 completed slot을 예약합니다. completed budget이 이미 꽉 찼으면 해당 prompt group은 이어서 생성하거나 queue에 넣지 않고, console log를 남긴 뒤 drop합니다. 이렇게 하면 in-flight를 넉넉히 유지하면서도 learner가 소비하지 못한 완료 sample이 무한히 쌓이지 않습니다.
 
 관측된 병목 구조:
 
@@ -1096,7 +1114,7 @@ max_required_samples
 - [agent_loop.py](/NHNHOME/OSWorld/verl/experimental/agent_loop/agent_loop.py:1206)의 `_collect_raw_outputs()`는 group 내부 8개 trajectory를 `asyncio.gather(*tasks)`로 실행하고, 8개가 전부 끝날 때까지 반환하지 않습니다.
 - [fully_async_rollouter.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py:618)의 `_process_single_sample_streaming()`은 `generate_sequences_single(...)` 전체 반환을 기다린 뒤에야 HPT gate와 queue put을 수행합니다.
 - [hpt_gate.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/hpt_gate.py:79)의 HPT gate는 정확히 `rollout.n`개 score를 요구합니다. 따라서 7/8 trajectory가 끝나도 나머지 1개가 끝나기 전까지 prompt-level sample은 learner queue로 들어갈 수 없습니다.
-- [fully_async_rollouter.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py:794)의 pause 조건은 `staleness_samples >= max_required_samples`입니다. 이번 설정에서는 `max_required_samples=16`이라, learner보다 16 prompt group 앞서면 새 공급이 멈춥니다.
+- [fully_async_rollouter.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py:858)의 pause 조건은 이제 `completed_samples >= max_completed_samples`입니다. started/in-flight group 수는 별도의 `max_inflight_prompt_groups`로 제어합니다.
 - [web_tool_agent_loop.py](/NHNHOME/OSWorld/verl/experimental/agent_loop/web_tool_agent_loop.py:349)의 WebOSGym generation input은 windowing off일 때 `agent_data.messages`와 `agent_data.image_data` 전체를 그대로 사용합니다. 따라서 후반 trajectory는 텍스트 token 수가 작아 보여도 실제 VLM call에는 누적 screenshot이 계속 들어갑니다.
 
 이번 trace의 정량 결과:
@@ -1190,32 +1208,33 @@ Active generation/group completion 축:
 - 완료 trajectory 35개 기준 executed action median은 16, `num_turns` median은 34입니다. 각 trajectory가 길고, group 안의 일부 trajectory가 늦게 끝나면 8/8 barrier 때문에 trainer에 아무 것도 못 들어갑니다.
 - 따라서 concurrency sweep은 observation delay 축소와 별개로 필요합니다. 목표는 GPU에 더 많은 independent generation request를 공급하고, 한 group의 long-tail이 전체 learner를 굶기지 않게 만드는 것입니다.
 
-설정 sweep은 active prompt group을 키우는 방향으로 갑니다.
+설정 sweep은 이제 `max_concurrent_samples_per_gpu`를 직접 키우는 방식이 아니라, in-flight prompt group cap과 completed backlog cap을 분리해서 봅니다.
 
 ```text
 Stage A:
-  max_concurrent_samples_per_gpu = 32
+  max_inflight_prompt_groups = 32
+  max_completed_prompt_groups = 16
   staleness_threshold = 1.0
-  max_required_samples = 16
-  active prompt groups = min(4 GPUs * (32 / 8), 16) = 16
-  active trajectories = 128
+  active prompt groups <= 32
+  completed prompt groups <= 16
+  active trajectories <= 32 * rollout.n = 256
 
 Stage B:
-  max_concurrent_samples_per_gpu = 48
-  staleness_threshold = 2.0
-  max_required_samples = 24
-  active prompt groups = min(4 GPUs * (48 / 8), 24) = 24
-  active trajectories = 192
+  max_inflight_prompt_groups = 48
+  max_completed_prompt_groups = 16 또는 24
+  staleness_threshold = 1.0
+  active prompt groups <= 48
+  completed prompt groups <= 16 또는 24
 
 Stage C:
-  max_concurrent_samples_per_gpu = 64
-  staleness_threshold = 3.0
-  max_required_samples = 32
-  active prompt groups = min(4 GPUs * (64 / 8), 32) = 32
-  active trajectories = 256
+  max_inflight_prompt_groups = 64
+  max_completed_prompt_groups = 24 또는 32
+  staleness_threshold = 1.0
+  active prompt groups <= 64
+  completed prompt groups <= 24 또는 32
 ```
 
-Stage A가 우선입니다. 현재 64 trajectory에서 browser/RAM pressure가 이미 있는 상태이므로, 192/256 trajectory로 바로 뛰면 host RAM, Chrome process, screenshot buffer, queue memory가 먼저 터질 수 있습니다. Stage B/C는 `time_to_first_loop_collection_completed`가 줄고 RAM/Chrome pressure가 안정적인 것을 확인한 뒤에만 진행합니다.
+Stage A가 우선입니다. 현재 런처는 Stage A를 사용합니다. 다만 32 prompt group은 `rollout.n=8` 기준 최대 256 trajectory까지 열릴 수 있으므로, host RAM, Chrome/Playwright process 수, screenshot buffer, queue memory를 반드시 같이 봐야 합니다. Stage B/C는 `time_to_first_loop_collection_completed`가 줄고 RAM/Chrome pressure가 안정적인 것을 확인한 뒤에만 진행합니다.
 
 두 번째 후보는 `rollout.n` 축소입니다. `n=8`은 group-relative advantage와 HPT routing 판단에는 유리하지만, web task에서는 8개 trajectory 중 늦은 몇 개가 prompt-level sample 전체를 막는 barrier가 됩니다. Stage A/B에서도 첫 learner update가 지나치게 늦으면 `rollout.n=4` profile을 별도로 검토합니다. 이는 GRPO/HPT 통계 자체를 바꾸므로 launcher에서 조용히 바꾸지 말고, 별도 실험 profile로 비교해야 합니다.
 
@@ -1460,6 +1479,7 @@ hpt/system_stop_positive_adv_rows
 31. 다음: known-bad `web_osgym_window_enable=True` path를 쓰지 않고, generation input boundary에서 안전한 screenshot 상한 또는 샘플링을 설계합니다. 목표는 `AgentLoopOutput`/materialization 계약을 깨지 않으면서 후반 VLM call의 image span을 줄이는 것입니다.
 32. 완료: `tau_star_457` long run의 학습 신호를 점검했습니다. SFT/RL route, mixed assembly, old-logprob anchor, rollout-correction exclusion, actor backward/update는 의도대로 동작했습니다. `score/sum`은 SFT pseudo reward가 섞인 training metric이므로 환경 성공률로 해석하지 않습니다.
 33. 현재 유지: 성공 RL trajectory 안의 invalid tool token이나 `FAIL` token이 양의 advantage를 받을 수 있는 현상은 RL sequence-level credit assignment의 noise로 보고 당장 hard gate를 넣지 않습니다. 대신 `score/rl_env_only`, `hpt/invalid_tool_positive_adv_rows`, `hpt/model_fail_positive_adv_rows` 같은 metric으로 장기 run에서 비중을 추적합니다.
+34. 완료: rollout supply control을 2-knob 구조로 분리했습니다. `async_training.max_inflight_prompt_groups`는 started/in-flight prompt group cap이고, `async_training.max_completed_prompt_groups`는 trainer를 기다리는 완료 prompt group cap입니다. 새 키가 없으면 legacy behavior를 유지합니다. 새 HPT 런처는 Stage A로 `32/16`을 사용하며, completed budget을 넘은 prompt group은 HPT gate와 queue put 전에 console log를 남기고 drop합니다.
 
 이 순서가 좋은 이유는 앞 단계가 뒤 단계의 입력 계약을 고정하기 때문입니다. 특히 `τ*` materialized row와 mixed batch schema가 먼저 안정되어야 loss를 제대로 만들 수 있습니다.
 

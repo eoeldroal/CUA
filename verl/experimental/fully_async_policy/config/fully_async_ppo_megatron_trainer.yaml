@@ -11,6 +11,14 @@ async_training:
   # Maximum samples staleness threshold
   staleness_threshold: 0.1
 
+  # Optional global cap on active prompt groups submitted by the rollouter.
+  # If null, the legacy rollout.agent.max_concurrent_samples_per_gpu-derived cap is used.
+  max_inflight_prompt_groups: null
+
+  # Optional cap on completed prompt groups waiting for the trainer.
+  # If null, this defaults to max_required_samples.
+  max_completed_prompt_groups: null
+
   # Frequency of parameter synchronization between rollouter and trainer, 
   # One step means trainer obtains a batch of required samples
   trigger_parameter_sync_step: 4
