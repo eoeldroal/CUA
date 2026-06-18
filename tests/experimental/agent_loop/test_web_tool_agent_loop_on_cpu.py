@@ -654,6 +654,56 @@ def test_generation_uses_compact_server_prompt_ids_for_image_bearing_sglang_requ
     asyncio.run(_run())
 
 
+def test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop():
+    class _AbortServerManager:
+        async def generate(self, **kwargs):
+            del kwargs
+            return TokenOutput(
+                token_ids=[],
+                log_probs=[],
+                num_preempted=0,
+                stop_reason="abort",
+                extra_fields={"global_steps": 3},
+            )
+
+    class _NoToolParser:
+        last_parse_error = None
+
+        async def extract_tool_calls(self, response_ids, tools):
+            del response_ids, tools
+            return "", []
+
+    async def _run():
+        loop = _make_loop()
+        loop.rollout_config = SimpleNamespace(
+            name="sglang",
+            skip_tokenizer_init=True,
+            custom={},
+            multi_turn=SimpleNamespace(
+                web_osgym_window_enable=False,
+                web_osgym_window_history_n=1,
+                web_osgym_window_max_images_per_sample=6,
+            ),
+        )
+        loop.server_manager = _AbortServerManager()
+        loop.tool_parser = _NoToolParser()
+        loop.tool_parser_name = "noop"
+
+        agent_data = _agent_data(_FakeWebTool())
+        agent_data.prompt_ids = [100]
+        agent_data.extra_fields["web_osgym_env_reward_score"] = 0.0
+        agent_data.extra_fields["web_osgym_reward_fetched"] = True
+
+        state = await loop._handle_generating_state(agent_data, {})
+
+        assert state == AgentState.TERMINATED
+        assert agent_data.extra_fields["infra_abort"] is True
+        assert agent_data.response_mask == []
+        assert agent_data.extra_fields["web_osgym_assistant_turns"][-1]["generation"]["stop_reason"] == "abort"
+
+    asyncio.run(_run())
+
+
 def test_generation_caps_per_turn_max_new_tokens_by_remaining_budget():
     async def _run():
         loop = _make_integration_loop(_FakeWebTool())

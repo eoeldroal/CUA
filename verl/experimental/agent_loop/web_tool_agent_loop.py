@@ -10,9 +10,9 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput, register
 from verl.experimental.agent_loop.qwen_coder_structured_output import build_qwen_coder_structured_tag_json
-from verl.experimental.agent_loop.web_osgym_trajectory_logger import WebOsGymTrajectoryLogger
 from verl.experimental.agent_loop.tool_agent_loop import (
     _TOOL_PARSE_ERROR_RETRY_COUNT_KEY,
     AgentData,
@@ -20,9 +20,10 @@ from verl.experimental.agent_loop.tool_agent_loop import (
     ToolAgentLoop,
 )
 from verl.experimental.agent_loop.tool_parser import ToolParseError
-from verl.experimental.agent_loop.web_osgym_rl_prompt_window import build_web_osgym_prompt_window
-from verl.experimental.agent_loop.web_osgym_windowing import build_mini_step_image_spans
 from verl.experimental.agent_loop.web_osgym_loop_mixin import WebOsGymLoopMixin
+from verl.experimental.agent_loop.web_osgym_rl_prompt_window import build_web_osgym_prompt_window
+from verl.experimental.agent_loop.web_osgym_trajectory_logger import WebOsGymTrajectoryLogger
+from verl.experimental.agent_loop.web_osgym_windowing import build_mini_step_image_spans
 from verl.utils.chat_template import apply_chat_template
 from verl.utils.profiler import simple_timer
 from verl.utils.rollout_trace import rollout_trace_op
@@ -160,7 +161,12 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
         response_end: int,
         response_text: str,
         actions: list[dict[str, Any]],
+        generation: dict[str, Any] | None = None,
     ) -> None:
+        generation_info = dict(generation or {})
+        generation_info.setdefault("response_start", int(response_start))
+        generation_info.setdefault("response_end", int(response_end))
+        generation_info.setdefault("response_token_count", max(0, int(response_end) - int(response_start)))
         turns = list(agent_data.extra_fields.get("web_osgym_assistant_turns") or [])
         turns.append(
             {
@@ -170,6 +176,7 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
                 "response_end": int(response_end),
                 "response_text": response_text,
                 "actions": [dict(action) for action in actions if isinstance(action, dict)],
+                "generation": generation_info,
             }
         )
         agent_data.extra_fields["web_osgym_assistant_turns"] = turns
@@ -603,6 +610,7 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
             "user_turn": latest_turn.get("user_turn"),
             "observation_step_idx": latest_turn.get("observation_step_idx"),
             "model_output_text": latest_turn.get("response_text"),
+            "generation": dict(latest_turn.get("generation") or {}),
             "tool_call_count": len(agent_data.tool_calls),
             "tool_calls_raw": [item.get("arguments") for item in traced_tool_calls],
             "tool_calls_parsed": [item.get("parsed_arguments") for item in traced_tool_calls],
@@ -944,6 +952,8 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
                 image_data=generation_inputs.images,
                 video_data=generation_inputs.videos,
             )
+        if output.stop_reason in ("abort", "aborted"):
+            agent_data.extra_fields["infra_abort"] = True
         if agent_data.metrics.get("num_preempted") is None:
             agent_data.metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
         else:
@@ -977,6 +987,13 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
             response_end=len(agent_data.response_mask),
             response_text=response_text,
             actions=[],
+            generation={
+                "prompt_token_count": len(request_prompt_ids),
+                "response_token_count": len(agent_data.response_ids),
+                "max_new_tokens": effective_sampling_params.get("max_new_tokens"),
+                "stop_reason": output.stop_reason,
+                "num_preempted": output.num_preempted,
+            },
         )
 
         active_tools = getattr(agent_data, "_active_tools", self.tools)

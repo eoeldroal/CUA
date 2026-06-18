@@ -24,7 +24,6 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-from WebOSWorld.webgym_rl.reward_fn_webgym_rl import compute_score_webgym_rl
 from verl.experimental.agent_loop.agent_loop import (
     AgentLoopMetrics,
     AgentLoopOutput,
@@ -40,6 +39,7 @@ from verl.trainer.ppo.reward import extract_reward
 from verl.utils.dataset.rl_dataset import RLHFDataset
 from verl.workers.reward_manager.naive import NaiveRewardManager
 from verl.workers.rollout.replica import TokenOutput
+from WebOSWorld.webgym_rl.reward_fn_webgym_rl import compute_score_webgym_rl
 
 
 class _FakeServerManager:
@@ -190,6 +190,30 @@ class _FakeRewardWorkerHandle:
         self.compute_score = _FakeRewardRemoteMethod(result)
 
 
+class _PostprocessDummyWorker:
+    _compute_multi_modal_inputs = AgentLoopWorker._compute_multi_modal_inputs
+    _compute_position_ids = AgentLoopWorker._compute_position_ids
+    _compute_score = AgentLoopWorker._compute_score
+    _compute_teacher_logprobs = AgentLoopWorker._compute_teacher_logprobs
+    _pad_agent_loop_sequence = AgentLoopWorker._pad_agent_loop_sequence
+    _pad_response_logprobs = AgentLoopWorker._pad_response_logprobs
+    _validate_agent_loop_response_lengths = AgentLoopWorker._validate_agent_loop_response_lengths
+    distillation_enabled = False
+
+    def __init__(self, *, calculate_log_probs: bool = False):
+        self.tokenizer = _FakeTokenizer()
+        self.rollout_config = OmegaConf.create(
+            {
+                "prompt_length": 4,
+                "response_length": 4,
+                "calculate_log_probs": calculate_log_probs,
+            }
+        )
+        self.processor = None
+        self.reward_loop_worker_handles = None
+        self.teacher_server_manager = None
+
+
 @pytest.mark.asyncio
 async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu():
     # Minimal config surface used by the agent loops.
@@ -292,19 +316,6 @@ async def test_agent_loop_extra_fields_schema_stable_for_training_concat_on_cpu(
 
 @pytest.mark.asyncio
 async def test_agent_loop_postprocess_accepts_read_only_routed_experts_on_cpu():
-    class _DummyWorker:
-        _compute_multi_modal_inputs = AgentLoopWorker._compute_multi_modal_inputs
-        _compute_position_ids = AgentLoopWorker._compute_position_ids
-        _compute_score = AgentLoopWorker._compute_score
-        _compute_teacher_logprobs = AgentLoopWorker._compute_teacher_logprobs
-        distillation_enabled = False
-
-        def __init__(self):
-            self.tokenizer = _FakeTokenizer()
-            self.rollout_config = OmegaConf.create({"prompt_length": 4, "response_length": 4})
-            self.processor = None
-            self.reward_loop_worker_handles = None
-
     routed_experts = np.arange(8, dtype=np.int64).reshape(4, 2, 1)
     routed_experts.setflags(write=False)
     assert not routed_experts.flags.writeable
@@ -325,7 +336,7 @@ async def test_agent_loop_postprocess_accepts_read_only_routed_experts_on_cpu():
             category=UserWarning,
         )
         internal = await AgentLoopWorker._agent_loop_postprocess(
-            _DummyWorker(),
+            _PostprocessDummyWorker(),
             output,
             validate=False,
             raw_prompt=[{"role": "user", "content": "hi"}],
@@ -337,6 +348,95 @@ async def test_agent_loop_postprocess_accepts_read_only_routed_experts_on_cpu():
     torch.testing.assert_close(internal.routed_experts[:, 2:6], expected)
     assert torch.count_nonzero(internal.routed_experts[:, :2]) == 0
     assert torch.count_nonzero(internal.routed_experts[:, 6:]) == 0
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_postprocess_empty_response_ids_materializes_zero_masks_on_cpu():
+    output = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[],
+        response_mask=[],
+        metrics=AgentLoopMetrics(),
+        extra_fields={},
+    )
+
+    internal = await AgentLoopWorker._agent_loop_postprocess(
+        _PostprocessDummyWorker(calculate_log_probs=True),
+        output,
+        validate=False,
+        raw_prompt=[{"role": "user", "content": "hi"}],
+    )
+
+    assert internal.response_ids.tolist() == [[0, 0, 0, 0]]
+    assert internal.response_mask.tolist() == [[0, 0, 0, 0]]
+    assert internal.attention_mask[:, -4:].tolist() == [[0, 0, 0, 0]]
+    assert internal.response_logprobs is None
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_postprocess_rejects_misaligned_response_logprobs_on_cpu():
+    output = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[11, 12],
+        response_mask=[1, 1],
+        response_logprobs=[-0.1],
+        metrics=AgentLoopMetrics(),
+        extra_fields={},
+    )
+
+    with pytest.raises(ValueError, match="response_logprobs length"):
+        await AgentLoopWorker._agent_loop_postprocess(
+            _PostprocessDummyWorker(calculate_log_probs=True),
+            output,
+            validate=False,
+            raw_prompt=[{"role": "user", "content": "hi"}],
+        )
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_postprocess_rejects_misaligned_response_mask_on_cpu():
+    output = AgentLoopOutput(
+        prompt_ids=[101, 102],
+        response_ids=[11, 12],
+        response_mask=[1],
+        response_logprobs=[-0.1, -0.2],
+        metrics=AgentLoopMetrics(),
+        extra_fields={},
+    )
+
+    with pytest.raises(ValueError, match="response_mask length"):
+        await AgentLoopWorker._agent_loop_postprocess(
+            _PostprocessDummyWorker(calculate_log_probs=True),
+            output,
+            validate=False,
+            raw_prompt=[{"role": "user", "content": "hi"}],
+        )
+
+
+def test_agent_loop_postprocess_does_not_treat_hpt_sft_metadata_as_generic_logprob_exemption():
+    internal = _to_internal(
+        output_prompt_ids=[101, 102],
+        output_response_ids=[11, 12],
+        output_response_mask=[1, 1],
+        metrics=AgentLoopMetrics(),
+        extra_fields={},
+        num_turns=1,
+        prompt_len=2,
+        response_len=2,
+    )
+    worker = _PostprocessDummyWorker(calculate_log_probs=True)
+
+    with pytest.raises(ValueError, match="response_logprobs"):
+        AgentLoopWorker._postprocess(
+            worker,
+            inputs=[internal],
+            input_non_tensor_batch={
+                "uid": np.array(["sft_uid"], dtype=object),
+                "index": np.array(["p-sft"], dtype=object),
+                "input_pos": np.array([0], dtype=object),
+                "extra_info": np.array([{"prompt_uid": "p-sft", "hpt_route": "sft"}], dtype=object),
+            },
+        )
 
 
 def test_web_osgym_training_reward_is_computed_by_reward_manager_from_extra_info():

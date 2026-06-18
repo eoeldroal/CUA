@@ -8,13 +8,17 @@ cd "${VERL_ROOT}"
 RUN_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 ROLLOUT_DATA_DIR="${ROLLOUT_DATA_DIR:-${VERL_ROOT}/logs/rollout_data/qwen35_webgym_fully_async_hpt_tool_veomni_${RUN_TIMESTAMP}}"
 # HPT input is one prompt-level parquet dataset. Each row is still an RL prompt
-# row, but may also carry optional tau_messages for SFT fallback routing.
-WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt}"
+# row and carries tau_messages for SFT fallback routing.
+WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt_tau_star_457}"
+WEBGYM_HPT_TRAIN_FILE="${WEBGYM_HPT_TRAIN_FILE:-${WEBGYM_HPT_DATASET_DIR}/train.parquet}"
+# FullyAsyncRollouter constructs a validation dataset during startup even when
+# validation is disabled below. Point it at train by default so the tau-star
+# HPT dataset can remain train-only.
+WEBGYM_HPT_VAL_FILE="${WEBGYM_HPT_VAL_FILE:-${WEBGYM_HPT_TRAIN_FILE}}"
 WEBGYM_TOOL_CONFIG_PATH="${WEBGYM_TOOL_CONFIG_PATH:-${VERL_ROOT}/WebOSWorld/config/tool_config/webgym_rl_tool_config.yaml}"
 WEBGYM_SYSTEM_PROMPT_PATH="${WEBGYM_SYSTEM_PROMPT_PATH:-${VERL_ROOT}/WebOSWorld/webgym_rl/system_prompt_webgym_rl_action_named.txt}"
 WEBGYM_INITIAL_MODEL_PATH="${WEBGYM_INITIAL_MODEL_PATH:-Qwen/Qwen3.5-9B}"
-WEBGYM_EXPERIMENT_NAME="${WEBGYM_EXPERIMENT_NAME:-qwen35_9b_step5_init_fully_async_webgym_hpt_tool}"
-
+WEBGYM_EXPERIMENT_NAME="${WEBGYM_EXPERIMENT_NAME:-qwen35_9b_hpt_tau_star_457_v1}"
 # HPT wraps the base policy objective. Keep this as a regular veRL loss mode
 # such as vanilla/cispo/gspo; do not use an HPT-specific loss_mode value.
 # The v1 draft defaults to vanilla because HPT prompt-equal aggregation needs a
@@ -61,7 +65,7 @@ HPT_CONFIG_ARGS=(
     #   fail_on_missing_tau=false
     async_hpt.enabled=True
     async_hpt.gamma=0.0
-    "async_hpt.tau_dataset_path=${WEBGYM_HPT_DATASET_DIR}/train.parquet"
+    "async_hpt.tau_dataset_path=${WEBGYM_HPT_TRAIN_FILE}"
     async_hpt.tau_messages_key=tau_messages
 )
 
@@ -130,7 +134,7 @@ HPT_TRAINER_ARGS=(
 )
 
 HPT_ASYNC_ARGS=(
-    async_training.staleness_threshold=0.5
+    async_training.staleness_threshold=1.0
     async_training.trigger_parameter_sync_step=2
     async_training.require_batches=1
 
@@ -150,8 +154,8 @@ WEB_OSGYM_UNIT_TRACE=1 \
 WEB_OSGYM_TOOL_TRACE_DIR="${ROLLOUT_DATA_DIR}" \
 python -m verl.experimental.fully_async_policy.fully_async_main \
     model_engine=veomni \
-    "data.train_files=['${WEBGYM_HPT_DATASET_DIR}/train.parquet']" \
-    "data.val_files=['${WEBGYM_HPT_DATASET_DIR}/val.parquet']" \
+    "data.train_files=['${WEBGYM_HPT_TRAIN_FILE}']" \
+    "data.val_files=['${WEBGYM_HPT_VAL_FILE}']" \
     data.prompt_key=prompt \
     data.truncation=error \
     data.max_prompt_length=3072 \
@@ -216,7 +220,7 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.multi_turn.format=qwen3_coder \
     actor_rollout_ref.rollout.agent.default_agent_loop=web_tool_agent \
     actor_rollout_ref.rollout.agent.num_workers=4 \
-    actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=24 \
+    actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=16 \
     actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=4096 \
     "reward.custom_reward_function.path=${VERL_ROOT}/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py" \
     reward.custom_reward_function.name=compute_score_webgym_rl \

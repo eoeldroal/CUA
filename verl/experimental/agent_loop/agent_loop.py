@@ -17,8 +17,8 @@ import logging
 import os
 import random
 import time
-from dataclasses import dataclass
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -35,12 +35,12 @@ from transformers import AutoProcessor, AutoTokenizer
 
 from verl.experimental.agent_loop.prometheus_utils import update_prometheus_config
 from verl.experimental.agent_loop.teacher_prompt import (
-    build_teacher_messages,
-    load_teacher_fewshot,
-    load_teacher_system_prompt,
     TeacherLogprobRequestContract,
     TeacherLogprobRows,
     TeacherPromptBuildResult,
+    build_teacher_messages,
+    load_teacher_fewshot,
+    load_teacher_system_prompt,
     teacher_images_with_runtime,
 )
 from verl.experimental.agent_loop.utils import resolve_config_path
@@ -61,7 +61,6 @@ from verl.utils.rollout_trace import (
     rollout_trace_op,
 )
 from verl.utils.tokenizer import normalize_token_ids
-from verl.workers.rollout.utils import build_sglang_prompt_token_contract
 from verl.workers.config import (
     DistillationConfig,
     DistillationLossConfig,
@@ -69,6 +68,7 @@ from verl.workers.config import (
     RolloutConfig,
 )
 from verl.workers.rollout.replica import DiffusionOutput, TokenOutput, get_rollout_replica_class
+from verl.workers.rollout.utils import build_sglang_prompt_token_contract
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -102,6 +102,7 @@ EXPORTED_EXTRA_FIELD_DEFAULTS = {
     "max_global_steps": None,
     "extras": None,
     "tool_parse_error_retry_count": 0,
+    "infra_abort": False,
 }
 
 
@@ -540,6 +541,67 @@ class DictConfigWrap:
 
 
 class AgentLoopOutputMaterializerMixin:
+    def _pad_agent_loop_sequence(
+        self,
+        token_ids: list[int],
+        *,
+        max_length: int,
+        return_attention_mask: bool,
+        empty_pad_value: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if len(token_ids) == 0:
+            pad_value = getattr(self.tokenizer, "pad_token_id", None) if empty_pad_value is None else empty_pad_value
+            if pad_value is None:
+                pad_value = 0
+            padded = {
+                "input_ids": torch.full((1, max_length), int(pad_value), dtype=torch.long),
+            }
+            if return_attention_mask:
+                padded["attention_mask"] = torch.zeros((1, max_length), dtype=torch.long)
+            return padded
+
+        padded = self.tokenizer.pad(
+            {"input_ids": token_ids},
+            padding="max_length",
+            max_length=max_length,
+            return_tensors="pt",
+            return_attention_mask=return_attention_mask,
+        )
+        if padded["input_ids"].dim() == 1:
+            padded["input_ids"] = padded["input_ids"].unsqueeze(0)
+            if return_attention_mask:
+                padded["attention_mask"] = padded["attention_mask"].unsqueeze(0)
+        return padded
+
+    def _pad_response_logprobs(self, output: AgentLoopOutput, *, response_length: int) -> torch.Tensor | None:
+        if output.response_logprobs is None:
+            return None
+        if len(output.response_logprobs) != len(output.response_ids):
+            raise ValueError(
+                "response_logprobs length must match response_ids length before materialization: "
+                f"response_logprobs={len(output.response_logprobs)} response_ids={len(output.response_ids)}."
+            )
+
+        response_logprobs = list(output.response_logprobs[:response_length])
+        pad_size = response_length - len(response_logprobs)
+        return torch.tensor(response_logprobs + [0.0] * pad_size, dtype=torch.float32).unsqueeze(0)
+
+    def _validate_agent_loop_response_lengths(self, output: AgentLoopOutput) -> None:
+        if len(output.response_mask) != len(output.response_ids):
+            raise ValueError(
+                "response_mask length must match response_ids length before materialization: "
+                f"response_mask={len(output.response_mask)} response_ids={len(output.response_ids)}."
+            )
+        if output.response_logprobs is not None and len(output.response_logprobs) != len(output.response_ids):
+            raise ValueError(
+                "response_logprobs length must match response_ids length before materialization: "
+                f"response_logprobs={len(output.response_logprobs)} response_ids={len(output.response_ids)}."
+            )
+
+    def _should_require_response_logprobs(self, input_non_tensor_batch: dict | None = None) -> bool:
+        del input_non_tensor_batch
+        return bool(_select_config(getattr(self, "rollout_config", None), "calculate_log_probs", default=False))
+
     async def materialize_raw_outputs(
         self,
         raw_outputs: list[AgentLoopOutput],
@@ -644,45 +706,30 @@ class AgentLoopOutputMaterializerMixin:
         prompt_length = int(kwargs.pop("_prompt_length_override", self.rollout_config.prompt_length))
         response_length = int(kwargs.pop("_response_length_override", self.rollout_config.response_length))
         output.extra_fields["raw_prompt"] = kwargs["raw_prompt"]
+        self._validate_agent_loop_response_lengths(output)
 
         self.tokenizer.padding_side = "left"
-        prompt_output = self.tokenizer.pad(
-            {"input_ids": output.prompt_ids},
-            padding="max_length",
+        prompt_output = self._pad_agent_loop_sequence(
+            output.prompt_ids,
             max_length=prompt_length,
-            return_tensors="pt",
             return_attention_mask=True,
         )
-        if prompt_output["input_ids"].dim() == 1:
-            prompt_output["input_ids"] = prompt_output["input_ids"].unsqueeze(0)
-            prompt_output["attention_mask"] = prompt_output["attention_mask"].unsqueeze(0)
 
         self.tokenizer.padding_side = "right"
-        response_output = self.tokenizer.pad(
-            {"input_ids": output.response_ids},
-            padding="max_length",
+        response_output = self._pad_agent_loop_sequence(
+            output.response_ids,
             max_length=response_length,
-            return_tensors="pt",
             return_attention_mask=True,
         )
-        if response_output["input_ids"].dim() == 1:
-            response_output["input_ids"] = response_output["input_ids"].unsqueeze(0)
-            response_output["attention_mask"] = response_output["attention_mask"].unsqueeze(0)
 
-        response_mask_output = self.tokenizer.pad(
-            {"input_ids": output.response_mask},
-            padding="max_length",
+        response_mask_output = self._pad_agent_loop_sequence(
+            output.response_mask,
             max_length=response_length,
-            return_tensors="pt",
             return_attention_mask=False,
+            empty_pad_value=0,
         )
-        if response_mask_output["input_ids"].dim() == 1:
-            response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
 
-        response_logprobs = None
-        if output.response_logprobs is not None:
-            pad_size = response_length - len(output.response_logprobs)
-            response_logprobs = torch.tensor(output.response_logprobs + [0.0] * pad_size).unsqueeze(0)
+        response_logprobs = self._pad_response_logprobs(output, response_length=response_length)
 
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)
@@ -1294,6 +1341,7 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
         prompt_length = int(kwargs.pop("_prompt_length_override", self.rollout_config.prompt_length))
         response_length = int(kwargs.pop("_response_length_override", self.rollout_config.response_length))
         output.extra_fields["raw_prompt"] = kwargs["raw_prompt"]
+        self._validate_agent_loop_response_lengths(output)
 
         # Some AgentLoop may have already computed the reward score, e.g SWE-agent.
 
@@ -1317,43 +1365,27 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
 
         # TODO(wuxibin): remove padding and use tensordict.
         self.tokenizer.padding_side = "left"
-        prompt_output = self.tokenizer.pad(
-            {"input_ids": output.prompt_ids},
-            padding="max_length",
+        prompt_output = self._pad_agent_loop_sequence(
+            output.prompt_ids,
             max_length=prompt_length,
-            return_tensors="pt",
             return_attention_mask=True,
         )
-        if prompt_output["input_ids"].dim() == 1:
-            prompt_output["input_ids"] = prompt_output["input_ids"].unsqueeze(0)
-            prompt_output["attention_mask"] = prompt_output["attention_mask"].unsqueeze(0)
 
         self.tokenizer.padding_side = "right"
-        response_output = self.tokenizer.pad(
-            {"input_ids": output.response_ids},
-            padding="max_length",
+        response_output = self._pad_agent_loop_sequence(
+            output.response_ids,
             max_length=response_length,
-            return_tensors="pt",
             return_attention_mask=True,
         )
-        if response_output["input_ids"].dim() == 1:
-            response_output["input_ids"] = response_output["input_ids"].unsqueeze(0)
-            response_output["attention_mask"] = response_output["attention_mask"].unsqueeze(0)
 
-        response_mask_output = self.tokenizer.pad(
-            {"input_ids": output.response_mask},
-            padding="max_length",
+        response_mask_output = self._pad_agent_loop_sequence(
+            output.response_mask,
             max_length=response_length,
-            return_tensors="pt",
             return_attention_mask=False,
+            empty_pad_value=0,
         )
-        if response_mask_output["input_ids"].dim() == 1:
-            response_mask_output["input_ids"] = response_mask_output["input_ids"].unsqueeze(0)
 
-        response_logprobs = None
-        if output.response_logprobs is not None:
-            pad_size = response_length - len(output.response_logprobs)
-            response_logprobs = torch.tensor(output.response_logprobs + [0.0] * pad_size).unsqueeze(0)
+        response_logprobs = self._pad_response_logprobs(output, response_length=response_length)
 
         response_mask = response_mask_output["input_ids"] * response_output["attention_mask"]
         attention_mask = torch.cat([prompt_output["attention_mask"], response_output["attention_mask"]], dim=1)
@@ -1686,8 +1718,35 @@ class AgentLoopWorker(AgentLoopOutputMaterializerMixin):
         input_ids = torch.cat([input.input_ids for input in inputs], dim=0)
         position_ids = torch.cat([input.position_ids for input in inputs], dim=0)
         optional_outputs = {}
-        if inputs[0].response_logprobs is not None:
-            optional_outputs["rollout_log_probs"] = torch.cat([input.response_logprobs for input in inputs], dim=0)
+        has_response_logprobs = any(input.response_logprobs is not None for input in inputs)
+        should_require_response_logprobs = getattr(self, "_should_require_response_logprobs", None)
+        expects_response_logprobs = (
+            bool(should_require_response_logprobs(input_non_tensor_batch))
+            if callable(should_require_response_logprobs)
+            else bool(_select_config(getattr(self, "rollout_config", None), "calculate_log_probs", default=False))
+        )
+        if has_response_logprobs or expects_response_logprobs:
+            generated_row_flags = (response_mask.sum(dim=1) > 0).detach().cpu().tolist()
+            missing_generated_logprob_rows = [
+                idx
+                for idx, (input, has_generated_response) in enumerate(zip(inputs, generated_row_flags, strict=True))
+                if input.response_logprobs is None and has_generated_response
+            ]
+            if missing_generated_logprob_rows:
+                raise ValueError(
+                    "rollout.calculate_log_probs=True but response_logprobs are missing for generated response rows: "
+                    f"{missing_generated_logprob_rows}"
+                )
+        if has_response_logprobs or expects_response_logprobs:
+            optional_outputs["rollout_log_probs"] = torch.cat(
+                [
+                    input.response_logprobs
+                    if input.response_logprobs is not None
+                    else torch.zeros_like(input.response_ids, dtype=torch.float32)
+                    for input in inputs
+                ],
+                dim=0,
+            )
         if inputs[0].routed_experts is not None:
             optional_outputs["routed_experts"] = torch.cat([input.routed_experts for input in inputs], dim=0)
         if inputs[0].teacher_logprobs is not None and inputs[0].teacher_ids is not None:

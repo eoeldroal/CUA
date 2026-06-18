@@ -6,6 +6,7 @@ import torch
 
 from verl import DataProto
 from verl.experimental.fully_async_policy.fully_async_trainer import FullyAsyncTrainer
+from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 
 _TrainerImpl = FullyAsyncTrainer.__ray_actor_class__
 
@@ -93,3 +94,31 @@ def test_hpt_monitoring_ignores_neutral_padding_rows():
     assert metrics["hpt/num_sft"] == pytest.approx(1.0)
     assert metrics["hpt/num_rl_groups"] == pytest.approx(0.0)
     assert metrics["hpt/offline_data_ratio"] == pytest.approx(1.0)
+
+
+def test_hpt_score_sum_uses_rl_group_scores_and_ignores_sft_pseudo_reward():
+    reward_tensor = torch.zeros(3, 4, dtype=torch.float32)
+    reward_tensor[0, -1] = 1.0  # SFT beta pseudo reward; must not affect score/sum.
+    reward_tensor[1, -1] = 1.0
+
+    batch = DataProto.from_dict(
+        tensors={
+            "hpt_is_sft": torch.tensor([True, False, False], dtype=torch.bool),
+            "hpt_seq_weight": torch.tensor([1.0, 0.5, 0.5], dtype=torch.float32),
+        },
+        non_tensors={
+            "hpt_group_uid": np.array(["uid-sft", "uid-rl", "uid-rl"], dtype=object),
+            "hpt_route_is_sft": np.array([True, False, False], dtype=object),
+            "hpt_missing_tau": np.array([False, False, False], dtype=object),
+            "hpt_success_probability": np.array([0.0, 0.5, 0.5], dtype=object),
+        },
+    )
+
+    metrics = SeparateRayPPOTrainer._compute_reward_breakdown_metrics(
+        reward_tensor,
+        reward_extra_infos_dict=None,
+        batch=batch,
+    )
+
+    assert reward_tensor.sum(dim=-1).mean().item() == pytest.approx(2.0 / 3.0)
+    assert metrics["score/sum"] == pytest.approx(0.25)

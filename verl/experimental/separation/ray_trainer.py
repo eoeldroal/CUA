@@ -281,7 +281,11 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
         metrics: dict[str, float] = {}
 
         if reward_tensor is not None:
-            metrics["score/sum"] = float(reward_tensor.sum(dim=-1).mean().item())
+            hpt_score_sum = SeparateRayPPOTrainer._compute_hpt_rl_score_sum_metric(batch)
+            if hpt_score_sum is None:
+                metrics["score/sum"] = float(reward_tensor.sum(dim=-1).mean().item())
+            else:
+                metrics["score/sum"] = hpt_score_sum
 
         if not reward_extra_infos_dict:
             return metrics
@@ -338,6 +342,48 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
                 metrics["score/non_grounding_adjacency_ratio"] = float(np.mean(adjacency_ratios))
 
         return metrics
+
+    @staticmethod
+    def _compute_hpt_rl_score_sum_metric(batch: DataProto | None) -> float | None:
+        if batch is None or batch.batch is None or "hpt_is_sft" not in batch.batch:
+            return None
+
+        group_uids = batch.non_tensor_batch.get("hpt_group_uid")
+        route_is_sft = batch.non_tensor_batch.get("hpt_route_is_sft")
+        success_probability = batch.non_tensor_batch.get("hpt_success_probability")
+        if group_uids is None or route_is_sft is None or success_probability is None:
+            raise ValueError("HPT score/sum requires hpt_group_uid, hpt_route_is_sft, and hpt_success_probability.")
+
+        batch_size = len(batch)
+        if len(group_uids) != batch_size or len(route_is_sft) != batch_size or len(success_probability) != batch_size:
+            raise ValueError("HPT score/sum metadata length must match batch size.")
+
+        active_mask = torch.ones(batch_size, dtype=torch.bool)
+        if "hpt_seq_weight" in batch.batch:
+            hpt_seq_weight = batch.batch["hpt_seq_weight"]
+            if hpt_seq_weight.dim() != 1 or int(hpt_seq_weight.shape[0]) != batch_size:
+                raise ValueError("HPT score/sum expects hpt_seq_weight to be rank 1 with the batch dimension.")
+            active_mask = hpt_seq_weight.detach().cpu().to(torch.float32) > 0
+
+        group_scores: dict[str, float] = {}
+        for row_idx, active in enumerate(active_mask.tolist()):
+            if not active:
+                continue
+            group_uid = str(group_uids[row_idx])
+            is_sft = bool(route_is_sft[row_idx])
+            score = 0.0 if is_sft else float(success_probability[row_idx])
+            if not np.isfinite(score):
+                raise ValueError(f"HPT score/sum found non-finite score at row {row_idx}: {score!r}.")
+            if group_uid in group_scores:
+                if group_scores[group_uid] != score:
+                    raise ValueError(f"HPT score/sum found inconsistent score for group {group_uid!r}.")
+                continue
+            group_scores[group_uid] = score
+
+        if not group_scores:
+            raise ValueError("HPT score/sum found no active HPT groups.")
+
+        return float(np.mean(np.asarray(list(group_scores.values()), dtype=np.float32)))
 
     @staticmethod
     def _augment_webgym_summary_rewards(

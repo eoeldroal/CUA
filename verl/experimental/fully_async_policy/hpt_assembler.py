@@ -48,6 +48,16 @@ class _HptAgentLoopMaterializer(AgentLoopWorker):
             )
         return multi_modal_inputs
 
+    def _should_require_response_logprobs(self, input_non_tensor_batch: dict | None = None) -> bool:
+        extra_infos = input_non_tensor_batch.get("extra_info") if input_non_tensor_batch else None
+        is_sft_materialization = (
+            extra_infos is not None
+            and all(isinstance(info, dict) and info.get("hpt_route") == "sft" for info in extra_infos)
+        )
+        if is_sft_materialization:
+            return False
+        return super()._should_require_response_logprobs(input_non_tensor_batch)
+
 
 class HptBatchAssembler:
     """Turn routed HPT rollout samples into learner-consumable DataProto rows."""
