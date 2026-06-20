@@ -90,6 +90,12 @@ def test_async_llm_server_manager_emits_replica_request_events(tmp_path, monkeyp
     assert events[1]["status"] == "ok"
     assert events[1]["output_tokens"] == 3
     assert output.extra_fields["rollout_server_id"] == "student-replica-0"
+    assert output.extra_fields["rollout_request_id"] == "request-0"
+    assert output.extra_fields["rollout_request_instance_id"] == events[0]["request_instance_id"]
+    assert output.extra_fields["rollout_prompt_token_count"] == 3
+    assert output.extra_fields["rollout_image_count"] == 0
+    assert output.extra_fields["rollout_video_count"] == 0
+    assert isinstance(output.extra_fields["rollout_remote_generate_ms"], float)
     assert load_balancer.released == ["student-replica-0"]
 
 
@@ -115,4 +121,5 @@ def test_async_llm_server_manager_uses_input_ids_only_runtime_contract():
     assert fake_server.calls[0]["prompt_ids"] == [10, 11, 12]
     assert "prompt_text" not in fake_server.calls[0]
     assert fake_server.calls[0]["image_data"] == ["image-1"]
+    assert output.extra_fields["rollout_image_count"] == 1
     assert load_balancer.released == ["student-replica-0"]

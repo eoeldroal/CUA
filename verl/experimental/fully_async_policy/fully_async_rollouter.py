@@ -116,6 +116,53 @@ def _has_infra_abort_marker(generated: Any) -> bool:
     return False
 
 
+def _extract_infra_abort_log_context(generated: Any) -> dict[str, Any]:
+    non_tensor_batch = getattr(generated, "non_tensor_batch", None)
+    if isinstance(non_tensor_batch, dict) and "infra_abort" in non_tensor_batch:
+        values = np.asarray(non_tensor_batch["infra_abort"], dtype=object).reshape(-1)
+        context: dict[str, Any] = {
+            "rows": int(values.size),
+            "abort_rows": int(sum(bool(value) for value in values)),
+        }
+        if "infra_abort_details" in non_tensor_batch:
+            details = np.asarray(non_tensor_batch["infra_abort_details"], dtype=object).reshape(-1)
+            first_detail = next((detail for detail in details if isinstance(detail, dict)), None)
+            if first_detail is not None:
+                context["first_abort_server_id"] = first_detail.get("server_id")
+                context["first_abort_image_count"] = first_detail.get("image_count")
+                context["first_abort_remote_generate_ms"] = first_detail.get("remote_generate_ms")
+                context["first_abort_response_tokens"] = first_detail.get("response_token_count")
+        return context
+
+    raw_outputs = getattr(generated, "raw_outputs", None)
+    if raw_outputs:
+        abort_outputs = [output for output in raw_outputs if bool(getattr(output, "extra_fields", {}).get("infra_abort"))]
+        context = {
+            "rows": len(raw_outputs),
+            "abort_rows": len(abort_outputs),
+            "zero_response_abort_rows": sum(1 for output in abort_outputs if len(getattr(output, "response_ids", []) or []) == 0),
+        }
+        first_detail = None
+        server_ids: list[Any] = []
+        for output in abort_outputs:
+            extra_fields = getattr(output, "extra_fields", {}) or {}
+            detail = extra_fields.get("infra_abort_details")
+            if first_detail is None and isinstance(detail, dict):
+                first_detail = detail
+            server_id = detail.get("server_id") if isinstance(detail, dict) else None
+            if server_id is not None:
+                server_ids.append(server_id)
+        if server_ids:
+            context["abort_server_ids"] = sorted({str(server_id) for server_id in server_ids})
+        if first_detail is not None:
+            context["first_abort_image_count"] = first_detail.get("image_count")
+            context["first_abort_remote_generate_ms"] = first_detail.get("remote_generate_ms")
+            context["first_abort_response_tokens"] = first_detail.get("response_token_count")
+        return context
+
+    return {}
+
+
 @ray.remote(num_cpus=10, max_concurrency=100)
 class FullyAsyncRollouter(SeparateRayPPOTrainer):
     """
@@ -677,6 +724,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         if self.hpt_rollout_gate is not None and _has_infra_abort_marker(ret):
             self.processed_sample_count += 1
             log_context = _extract_rollout_sample_log_context(rollout_sample)
+            log_context.update(_extract_infra_abort_log_context(ret))
             context_suffix = " ".join(f"{key}={value!r}" for key, value in log_context.items() if value is not None)
             if context_suffix:
                 context_suffix = f" {context_suffix}"

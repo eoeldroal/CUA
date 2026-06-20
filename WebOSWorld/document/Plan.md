@@ -1030,8 +1030,8 @@ launcher:
 
 current async settings:
   async_training.staleness_threshold=1.0
-  async_training.max_inflight_prompt_groups=32
-  async_training.max_completed_prompt_groups=16
+  async_training.max_inflight_prompt_groups=12
+  async_training.max_completed_prompt_groups=24
   actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=16
 
 unchanged HPT shape:
@@ -1042,7 +1042,7 @@ unchanged HPT shape:
   async_training.require_batches=1
 ```
 
-2-knob rollout supply control을 도입했습니다. `async_training.max_inflight_prompt_groups=32`는 rollouter가 동시에 실행할 수 있는 global prompt group 수이고, `async_training.max_completed_prompt_groups=16`은 trainer를 기다리는 완료 prompt group budget입니다. 두 값이 명시되어 있으면 `actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=16`은 legacy fallback으로만 남습니다. 따라서 현재 HPT 런처는 완료 backlog는 16 prompt group으로 묶되, 실행 중인 prompt group은 최대 32개까지 유지해 SGLang request 공급이 더 오래 끊기지 않게 합니다.
+2-knob rollout supply control을 도입했습니다. `async_training.max_inflight_prompt_groups=12`는 rollouter가 동시에 실행할 수 있는 global prompt group 수이고, `async_training.max_completed_prompt_groups=24`는 trainer를 기다리는 완료 prompt group budget입니다. 두 값이 명시되어 있으면 `actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=16`은 legacy fallback으로만 남습니다. 따라서 현재 HPT 런처는 4차 recovery profile로, 완료 backlog는 24 prompt group까지 허용하되 실행 중인 prompt group은 최대 12개로 제한해 SurfGym allocator timeout을 피하는 쪽에 둡니다.
 
 호환성 규칙은 보수적으로 두었습니다. 새 키가 없으면 기존처럼 `max_concurrent_samples_per_gpu / rollout.n * rollout_gpu_count`로 active prompt group cap을 계산하고, completed cap은 기존 `max_required_samples`를 그대로 씁니다. 새 키가 있을 때만 in-flight cap과 completed/backlog cap이 분리됩니다.
 
@@ -1062,7 +1062,7 @@ max_concurrent_samples_per_gpu=16
 => active trajectory 64개
 
 prompt group 내부 8개 trajectory가 모두 끝나야 RolloutSample 반환
-+ completed_samples 16 >= max_completed_prompt_groups 16 시 pause
++ completed_samples 24 >= max_completed_prompt_groups 24 시 pause
 + WebOSGym full_accumulated_prompt가 screenshot 15-22장을 후반 generation에 계속 포함
 + 긴 multi-turn / invalid tool-call / straggler trajectory
 => SGLang generation request 공급이 burst성으로 끊김
@@ -1155,9 +1155,251 @@ correlation:
 - 30초 동시 관측에서는 action log 증가가 없는 구간에도 GPU가 대부분 0%였고, GPU 5만 짧게 100% burst를 찍었습니다. 즉 병목은 screenshot sleep 하나만은 아니고, 긴 model generation burst, prompt group barrier, invalid action long-tail이 함께 작동합니다. 다만 screenshot floor는 코드상 확정된 고정 비용이므로 가장 먼저 줄일 수 있는 대상입니다.
 - 추가 180초 live monitor에서는 10초 window 단위로 action/log/file update가 0인 구간이 여러 번 나왔고, GPU util도 0%였습니다. 반면 generation burst가 생길 때도 모든 rollout GPU가 지속적으로 차는 것이 아니라 특정 GPU 1-3개만 짧게 96-100%를 찍었습니다. 이 결과는 긴 idle이 단순히 1초 screenshot delay의 반복만으로 생기는 것이 아니라, active generation request 자체가 충분히 촘촘하지 않다는 점을 보여줍니다.
 
-정리하면, 병목의 근본 원인은 **prompt group을 scheduling/queue 단위로 쓰면서 group 내부 trajectory 완료를 즉시 재충전하지 못하는 구조**입니다. 현재 구조에서는 nominal 64 trajectory가 떠 있어도, 먼저 끝난 trajectory slot이 같은 group의 long-tail trajectory 뒤에 묶입니다. 그 결과 시간이 지날수록 실제로 SGLang에 generation request를 공급하는 live trajectory 수가 줄고, GPU는 짧은 burst 후 긴 idle에 빠집니다.
+정리하면, 이전 trace에서 확인된 큰 구조 원인은 **prompt group을 scheduling/queue 단위로 쓰면서 group 내부 trajectory 완료를 즉시 재충전하지 못하는 구조**입니다. 현재 구조에서는 nominal 64-96 trajectory가 떠 있어도, 먼저 끝난 trajectory slot이 같은 group의 long-tail trajectory 뒤에 묶입니다. 그 결과 시간이 지날수록 실제로 SGLang에 generation request를 공급하는 live trajectory 수가 줄고, GPU는 짧은 burst 후 긴 idle에 빠집니다.
 
-따라서 `max_num_seqs`나 `max_num_batched_tokens`를 줄이는 식의 SGLang capacity 조정은 핵심 해결책이 아닙니다. SGLang이 꽉 찬 게 아니라 upstream supply가 끊기는 구조이기 때문입니다. SGLang scheduler CPU busy나 detokenizer polling은 보조 관측일 뿐이고, GPU util 저하의 1차 원인으로 보지 않습니다.
+다만 2026-06-19 `max_inflight_prompt_groups=12`, `max_completed_prompt_groups=24` live run을 다시 본 결과, group barrier 하나만으로는 현재 효율 저하를 충분히 설명하지 못합니다. 추가로 확인된 강한 원인은 아래입니다.
+
+```text
+loop collection waits:
+  3879.97s, 143.43s, 2240.69s, 492.66s
+
+trainer state:
+  16:06 이후 다음 batch를 기다림
+  trainer dump는 4.jsonl에서 멈춤
+
+rollouter trace:
+  step_1..54 trajectory 파일과 screenshot은 계속 갱신
+  432 trajectory dirs 중 377 summary.json 생성
+  complete prompt group 42개, incomplete prompt group 12개
+
+current monitor tail:
+  completed_samples=6
+  staleness_samples=6
+  total_generated_samples=22
+  hpt/num_rl_routed=6
+  hpt/num_sft_routed=16
+  mq_queue_size=0
+  active_tasks_size=12
+  pending_queue_size=128
+```
+
+핵심은 `trajectory.jsonl`과 `summary.json`만 보면 많은 trajectory가 계속 진행 또는 완료되고 있지만, learner queue로 들어가는 prompt group은 부족하다는 점입니다. 특히 현재 run에서는 `Dropped infra-aborted sample group ... before HPT gate and queue put`가 23회 확인되었습니다. 전체 trajectory 기준으로는 456개 중 summary 390개, complete prompt group 45개, incomplete prompt group 12개이고, `stop_reason="abort"` trajectory file 119개, `response_token_count=0` file 87개였습니다.
+
+```text
+dropped infra-aborted prompt groups:
+  sample_0_4, sample_0_13, sample_0_14, sample_0_15, sample_0_16,
+  sample_0_17, sample_0_18, sample_0_20, sample_0_21, sample_0_22,
+  sample_0_23, sample_0_19, sample_0_28, sample_0_29, sample_0_30,
+  sample_0_31, sample_0_32, sample_0_33, sample_0_34, sample_0_36,
+  sample_0_37, sample_0_39, sample_0_40
+```
+
+이 group들은 일부 또는 전체 trajectory가 `summary.json`까지 생성되어 있어도, 내부 generation turn 중 하나라도 `stop_reason="abort"`가 찍히면 HPT rollouter가 group 전체를 HPT gate와 queue put 전에 버립니다. 예를 들어 `step_23`은 8/8 summary가 모두 있고 summary상 termination은 `system_stop`이지만, 실제 `trajectory.jsonl` 첫 assistant turn에 `response_token_count=0`, `stop_reason="abort"`가 섞여 있어 group 전체가 drop되었습니다.
+
+현재 WebTool loop와 rollouter의 의미는 다음입니다.
+
+```text
+SGLang returns stop_reason in {"abort", "aborted"}
+  -> WebTool loop sets agent_data.extra_fields["infra_abort"] = True
+  -> partial_rollout=False 이므로 해당 turn을 재시도하지 않음
+  -> HPT rollouter sees infra_abort marker
+  -> prompt group 전체를 queue put 전에 drop
+```
+
+2026-06-19 추가 코드 추적 결과, 이 abort의 가장 강한 발생 경로는 parameter sync입니다. `async_training.partial_rollout=False`일 때 README는 "sync 시 active task 완료를 기다리고 새 task를 넣지 않는다"고 설명하지만, 실제 `CheckpointEngineManager.update_weights()`는 backend가 `naive`가 아니면 설정과 무관하게 모든 rollout replica에 `abort_all_requests()`를 먼저 호출합니다. SGLang 쪽 구현은 이를 `pause_generation(mode="abort")`로 전달하고, 그 결과 in-flight generation이 `stop_reason="abort"`로 반환됩니다. 현재 WebTool loop는 abort 출력을 별도 재시도하지 않고 tool call 없는 assistant turn으로 기록한 뒤 `system_stop` 종료처럼 summary를 남길 수 있습니다. 그래서 `summary.json`만 보면 정상 종료처럼 보이지만, `trajectory.jsonl` 내부 assistant turn에는 abort marker가 남고 HPT rollouter가 group 전체를 drop합니다.
+
+로그 시간순서도 이 경로와 맞습니다.
+
+```text
+15:17:43  trainer global_steps=2 local_trigger_step=2
+15:17:43  infra-abort drop sample_0_4, sample_0_20
+          이후 sync 중/직후 sample_0_18, sample_0_13 등 추가 drop
+15:18:41  _fit_update_weights finished, param_sync=58.0s
+15:18:41  reset_staleness, then next queue request
+```
+
+따라서 현재 병목은 "straggler가 느리다"보다 더 앞단에 있습니다. sync 한 번이 active generation을 끊고, 끊긴 group을 HPT가 학습 queue 밖으로 버리며, 남은 long-tail group만 계속 active slot을 잡습니다. 이 상태에서 trajectory-level scheduling만 먼저 넣으면 slot 회수는 개선될 수 있지만, parameter sync마다 in-flight request가 abort/drop되는 구조적 손실은 계속 남습니다.
+
+따라서 현재 효율 병목은 단순히 "느린 straggler"만이 아닙니다. 실제로는 아래 세 가지가 겹칩니다.
+
+```text
+1. parameter sync -> SGLang abort 발생
+2. HPT infra-abort group 전체 drop
+3. 남은 active group의 long-tail straggler
+=> trainer가 required_samples=4를 채우지 못해 장시간 대기
+=> rollout GPU에는 sparse burst만 들어감
+```
+
+또 하나의 관측은 SGLang CPU-side 비용입니다. 60초 `nvidia-smi dmon`에서는 rollout GPU 4-7 중 대부분 시간이 0% SM이고, GPU 5/6/7만 짧게 93-100% burst를 찍었습니다. 최신 snapshot에서도 GPU7만 95%를 찍고 GPU4-6은 0%였습니다. 같은 시각 `sglang::scheduler`는 각 프로세스가 약 124-125% CPU를 쓰고 RSS도 약 49GB-172GB까지 올라갔으며, `ray::SGLangHttpServer.generate`도 각 80-90% CPU와 수십 GB RSS를 사용했습니다. 시작 로그에는 `Triton is not supported on current platform, roll back to CPU.` 경고도 있습니다. 이 경고가 attention hot path 전체를 CPU로 내린다는 뜻으로 단정할 수는 없지만, 현재는 더 이상 "보조 관측"으로 버리면 안 됩니다. full accumulated multimodal prompt, image preprocessing, scheduler/waiting queue, HTTP serialization 중 어느 경계에서 GPU 공급이 끊기는지 별도 계측해야 합니다.
+
+따라서 `max_num_seqs`나 `max_num_batched_tokens`를 줄이는 식의 SGLang capacity 조정은 여전히 1차 해결책으로 보지 않습니다. 다만 현재 root-cause 후보는 아래처럼 갱신합니다.
+
+```text
+강함:
+  parameter sync -> SGLang abort -> HPT infra-abort group drop -> learner queue starvation
+  prompt group 8/8 barrier와 long-tail trajectory
+  full_accumulated_prompt로 인한 후반 VLM image span 15-22장
+
+중간:
+  SGLang scheduler/HTTP/image preprocessing CPU-side 병목
+  rollout GPU replica별 burst skew
+  action마다 screenshot 1초 floor
+
+약함 또는 보조:
+  max_num_seqs / max_num_batched_tokens capacity 부족
+  host RAM OOM. 현재 관측 시점에는 2.2TiB 중 available 약 1.1TiB
+```
+
+다음 분석은 trajectory-level scheduling 구현으로 바로 뛰지 않고, 먼저 sync/abort 계약과 SGLang CPU 경계 계측을 추가해 실제 공급 손실을 닫는 순서로 진행합니다. 현재 live run은 계측 추가 전 코드로 시작했기 때문에 `server_id`, `image_count`, `remote_generate_ms` 같은 새 abort 진단 필드는 다음 재시작 run에서 확인해야 합니다.
+
+2026-06-19 16:55-16:57에 같은 시간축으로 live run을 125초 관측했습니다.
+
+```text
+rollout GPU util, 5초 sample 평균:
+  GPU4 ~= 31%
+  GPU5 ~=  8%
+  GPU6 ~= 16%
+  GPU7 ~= 12%
+  전체 평균 ~= 17%
+
+같은 125초 window:
+  trajectory files: 456 -> 456
+  summary files:    392 -> 397
+  trainer dumps:      5 -> 5
+  action log delta:  약 30
+  UnitTrace delta:    5
+  SGLang scheduler CPU: 약 497% / 5 processes
+  SGLang HTTP CPU:      약 339% / 5 processes
+```
+
+이 결과는 현재 util 저하가 "GPU가 하나도 일을 못 한다"가 아니라, **일부 rollout GPU에만 짧은 generation burst가 들어오고 나머지 시간에는 SGLang에 지속적인 request 공급이 없는 상태**임을 보여줍니다. 더 중요한 점은 125초 동안 새 trajectory가 하나도 시작되지 않았다는 것입니다. `summary.json`만 5개 늘었으므로, rollouter는 새 prompt group을 공급하는 것이 아니라 이미 떠 있는 12개 group 내부의 남은 trajectory가 끝나기만 기다리고 있었습니다.
+
+같은 시점 incomplete group은 아래처럼 남아 있었습니다.
+
+```text
+step_45  7/8
+step_47  7/8
+step_48  6/8
+step_49  6/8
+step_50  1/8
+step_51  2/8
+step_52  3/8
+step_53  2/8
+step_54  1/8
+step_55  2/8
+step_56  0/8
+step_57  0/8
+```
+
+코드상 이유는 명확합니다. `FullyAsyncRollouter._processor_worker()`는 `len(active_tasks) >= max_concurrent_samples`이면 새 sample을 넣지 않고 active task 하나가 끝날 때까지 기다립니다. 그런데 active task 하나는 개별 trajectory가 아니라 prompt group입니다. `_process_single_sample_streaming()`은 `generate_sequences_single(source_batch)`를 기다리고, 그 아래 `AgentLoopWorker._collect_raw_outputs()`는 batch 안의 `rollout.n=8` trajectory를 `asyncio.gather(*tasks)`로 모두 기다립니다. 따라서 7/8이 완료된 prompt group도 실행 slot 하나를 계속 붙잡고, 새 prompt group은 시작되지 않습니다.
+
+현재 관측된 낮은 util의 직접 원인은 아래입니다.
+
+```text
+active prompt group cap = 12
+각 group은 내부 8개 trajectory가 모두 끝나야 반환
+125초 동안 새 trajectory 0개 시작
+남은 trajectory들은 generate/action/observation을 번갈아 수행
+generate request는 일부 replica/GPU에만 burst로 도착
+=> rollout GPU 평균 util 약 17%
+```
+
+따라서 현재 util 문제의 1차 원인은 SGLang capacity 부족도, Surfgym 서버 정지/느림도 아닙니다. **prompt-group 단위 active scheduling이 실제 실행 slot을 묶어 두고, 그 위에 sync abort/drop과 긴 multimodal/action trajectory가 겹쳐 learner queue와 SGLang request 공급을 동시에 말리는 구조**입니다.
+
+추가로, "몇 개 trajectory가 살아 있다면 그래도 몇 개 GPU가 계속 살아 있어야 하는 것 아닌가?"라는 의문을 현재 trace로 다시 분해했습니다. 답은 **alive trajectory와 active GPU generation은 같은 상태가 아니다**입니다. WebOSGym trajectory는 아래 상태를 반복합니다.
+
+```text
+model generate
+  -> tool parsing
+  -> SurfGym action HTTP
+  -> Playwright action
+  -> screenshot/observation
+  -> prompt/image 재구성
+  -> 다음 model generate
+```
+
+`trajectory.jsonl`에는 `generate_enter`/`generate_done` 경계가 없고, 현재 live run은 새 진단 코드가 반영되기 전이라 동시 generation 수를 직접 카운트할 수는 없습니다. 하지만 2026-06-19 17:00 이후 open trajectory 88개를 보면 age bucket은 `<5s=20`, `5-30s=40`, `30-120s=25`, `120s+=3`이었고, 마지막 기록은 대부분 `last_stop=stop`인 assistant turn입니다. 즉 많은 trajectory가 "다음 generate 요청을 이미 GPU에서 돌리는 중"이라기보다, 방금 generate/action/observation 한 턴을 끝내고 다음 turn 준비 또는 tool/action 경계에 흩어져 있습니다. 이 상태에서는 88개 trajectory가 살아 있어도 실제 SGLang generate request는 1-3개 replica에만 burst로 들어갈 수 있습니다.
+
+비동기 학습 overlap도 현재는 거의 얻지 못하고 있습니다. 현재까지 metric이 완전히 찍힌 trainer step 기준:
+
+```text
+step 1:
+  timing_s/gen              3891.1s
+  fully_async/total_wait    3880.0s
+  timing_s/update_actor       96.0s
+  timing_s/step             3987.5s
+  trainer idle ratio           97.6%
+  update_actor fraction         2.4%
+
+step 2:
+  timing_s/gen              2399.2s
+  fully_async/total_wait    2384.1s
+  timing_s/update_actor      102.4s
+  timing_s/step             2560.1s
+  trainer idle ratio           93.7%
+  update_actor fraction         4.0%
+```
+
+따라서 trainer GPU와 rollout GPU가 거의 동시에 일하지 않는다는 관측은 맞습니다. 이유는 trainer update가 불가능해서가 아니라, trainer가 4개 prompt group batch를 받을 때까지 수십 분 기다리는 시간이 압도적으로 길기 때문입니다. 비동기 구조의 이점은 "rollout이 계속 queue를 채우는 동안 trainer가 짧게 자주 update"할 때 생기는데, 현재는 queue가 비고 active group이 long-tail에 묶여 있어 trainer가 대부분 대기합니다.
+
+현재 util 저하를 phase로 나누면 더 명확합니다.
+
+```text
+Phase A: reset 직후 / 새 group 시작
+  새 trajectory가 대량 시작되고 prompt image count가 작음
+  rollout GPU 4-6이 60-98%까지 올라감
+  => 하드웨어나 SGLang capacity 자체가 원인은 아님
+
+Phase B: group aging / long-tail
+  active_tasks_size=12로 cap이 꽉 참
+  새 trajectory 시작이 멈춤
+  group 내부 일부 trajectory만 action/generate를 오가며 진행
+  rollout GPU는 1-2개만 짧게 burst, 평균 util 10-20%대로 하락
+
+Phase C: trainer batch가 간신히 모임
+  trainer update_actor는 약 100초만 수행
+  전체 step에서 2-4% duty cycle
+
+Phase D: parameter sync
+  CheckpointEngineManager가 in-flight SGLang request를 abort
+  HPT rollouter가 abort marker가 있는 group을 queue 전에 drop
+  이후 reset_staleness, 다시 Phase A로 돌아감
+```
+
+즉 본질은 단일 병목이 아니라 **queue starvation cycle**입니다.
+
+```text
+prompt-group active cap
+  + group 내부 n=8 gather barrier
+  + WebOSGym action/observation/prompt-build gap
+  + full accumulated multimodal prompt
+  + parameter-sync abort/drop
+=> trainer queue가 비고
+=> trainer GPU duty cycle 2-4%
+=> rollout GPU도 sparse burst만 수행
+=> 전체 async overlap 거의 없음
+```
+
+다음 실험은 이 cycle 중 어느 고리를 끊는지 명확히 분리해야 합니다.
+
+1. 계측 우선:
+   - `generate_enter/generate_done`, `tool_enter/tool_done`, `prompt_build_enter/done`을 live log로 남겨 실제 동시 SGLang generation 수를 직접 카운트합니다.
+   - rollouter monitor에 active group의 `0/8 ... 8/8` 분포, stranded completed trajectory 수, active group age p50/p90/max를 추가합니다.
+   - trainer의 `update_actor_start/end`, `param_sync_start/end`를 로그로 남겨 rollout GPU util과 같은 시간축에서 overlap을 봅니다.
+
+2. sync/abort 우선 실험:
+   - `partial_rollout=True`를 별도 run에서 테스트합니다. 의도는 parameter sync abort가 최종 `stop_reason=abort`로 HPT drop까지 전파되는지 줄이는 것입니다.
+   - 또는 `trigger_parameter_sync_step`을 키워 sync 빈도를 낮춥니다. 이건 off-policy/staleness tradeoff가 있으므로 성능 실험이 아니라 throughput 원인 분리 실험으로 먼저 봅니다.
+   - 장기적으로는 `partial_rollout=False`일 때 checkpoint sync가 무조건 `abort_all_requests()`를 호출하는 현 구현과 README 계약의 불일치를 정리해야 합니다.
+
+3. scheduling 실험:
+   - `trajectory-level scheduling + prompt-level accumulator`는 여전히 핵심 구조 개선 후보입니다.
+   - 다만 이것만 먼저 구현하면 sync abort/drop과 trainer queue starvation을 완전히 해결했다는 보장이 없습니다. 위 계측으로 active generation 수와 drop 원인을 같이 봐야 합니다.
+
+4. input/action 비용 실험:
+   - known-bad windowing은 쓰지 않습니다.
+   - 대신 안전한 image cap/sampling, screenshot settle delay 축소, action bundling을 각각 독립 실험합니다.
+   - 이들은 root scheduling을 대체하는 해결책이 아니라, long-tail과 group aging을 줄이는 보조 축입니다.
 
 **rollout throughput 개선 방향**
 
@@ -1208,10 +1450,15 @@ Active generation/group completion 축:
 - 완료 trajectory 35개 기준 executed action median은 16, `num_turns` median은 34입니다. 각 trajectory가 길고, group 안의 일부 trajectory가 늦게 끝나면 8/8 barrier 때문에 trainer에 아무 것도 못 들어갑니다.
 - 따라서 concurrency sweep은 observation delay 축소와 별개로 필요합니다. 목표는 GPU에 더 많은 independent generation request를 공급하고, 한 group의 long-tail이 전체 learner를 굶기지 않게 만드는 것입니다.
 
-설정 sweep은 이제 `max_concurrent_samples_per_gpu`를 직접 키우는 방식이 아니라, in-flight prompt group cap과 completed backlog cap을 분리해서 봅니다.
+설정 sweep은 이제 `max_concurrent_samples_per_gpu`를 직접 키우는 방식이 아니라, in-flight prompt group cap과 completed backlog cap을 분리해서 봅니다. 현재 런처는 4차 recovery profile인 `12/24`를 사용합니다.
 
 ```text
-Stage A:
+1차 baseline:
+  legacy max_concurrent_samples_per_gpu = 16
+  resolved active prompt groups = 8
+  max_completed_prompt_groups = max_required_samples = 16
+
+2차:
   max_inflight_prompt_groups = 32
   max_completed_prompt_groups = 16
   staleness_threshold = 1.0
@@ -1219,22 +1466,33 @@ Stage A:
   completed prompt groups <= 16
   active trajectories <= 32 * rollout.n = 256
 
-Stage B:
-  max_inflight_prompt_groups = 48
-  max_completed_prompt_groups = 16 또는 24
+3차 failed:
+  max_inflight_prompt_groups = 32
+  max_completed_prompt_groups = 24
   staleness_threshold = 1.0
-  active prompt groups <= 48
-  completed prompt groups <= 16 또는 24
+  active prompt groups <= 32
+  completed prompt groups <= 24
+  active trajectories <= 32 * rollout.n = 256
 
-Stage C:
-  max_inflight_prompt_groups = 64
-  max_completed_prompt_groups = 24 또는 32
+4차 recovery current:
+  max_inflight_prompt_groups = 12
+  max_completed_prompt_groups = 24
   staleness_threshold = 1.0
-  active prompt groups <= 64
-  completed prompt groups <= 24 또는 32
+  active prompt groups <= 12
+  completed prompt groups <= 24
+  active trajectories <= 12 * rollout.n = 96
+
+다음 후보:
+  max_inflight_prompt_groups = 16
+  max_completed_prompt_groups = 24
+  staleness_threshold = 1.0
+  active prompt groups <= 16
+  completed prompt groups <= 24
 ```
 
-Stage A가 우선입니다. 현재 런처는 Stage A를 사용합니다. 다만 32 prompt group은 `rollout.n=8` 기준 최대 256 trajectory까지 열릴 수 있으므로, host RAM, Chrome/Playwright process 수, screenshot buffer, queue memory를 반드시 같이 봐야 합니다. Stage B/C는 `time_to_first_loop_collection_completed`가 줄고 RAM/Chrome pressure가 안정적인 것을 확인한 뒤에만 진행합니다.
+3차 `32/24` run은 32 prompt group, 즉 최대 256 trajectory를 동시에 열도록 동작했고, SurfGym의 현재 wavepool capacity를 초과해 `Web/OSGym start failed ... Deadline exceeded in allocate`가 반복되었습니다. 해당 run에서 rollouter 내부 설정은 `max_concurrent_samples=32`, `max_concurrent_trajectories=256`, `max_completed_samples=24`로 정상 반영되었으므로, 실패 원인은 HPT loss나 SGLang이 아니라 Web/OSGym allocator capacity 초과로 봅니다.
+
+4차 `12/24`는 active supply를 96 trajectory 수준으로 낮춰 allocator timeout을 먼저 피하는 recovery profile입니다. completed backlog는 24로 유지해 trainer가 조금 늦게 소비하는 동안 완료된 prompt group을 보존합니다. 이 설정이 안정적이면 다음 후보는 `16/24`입니다. `16/24`는 최대 128 trajectory로 현재 SurfGym의 이론상 context 수와 맞닿기 때문에, 12/24에서 allocate timeout이 사라지는 것을 먼저 확인한 뒤에만 올립니다.
 
 두 번째 후보는 `rollout.n` 축소입니다. `n=8`은 group-relative advantage와 HPT routing 판단에는 유리하지만, web task에서는 8개 trajectory 중 늦은 몇 개가 prompt-level sample 전체를 막는 barrier가 됩니다. Stage A/B에서도 첫 learner update가 지나치게 늦으면 `rollout.n=4` profile을 별도로 검토합니다. 이는 GRPO/HPT 통계 자체를 바꾸므로 launcher에서 조용히 바꾸지 말고, 별도 실험 profile로 비교해야 합니다.
 
@@ -1340,10 +1598,10 @@ Decision: SGLang abort handling in HPT v1
 6. drop된 group은 SFT/RL 학습 row가 아니며, synthetic reward, zero-response neutral row, dummy supervised token으로 보정하지 않는다.
 7. 현재 v1에서는 retry queue를 만들지 않는다. 다음 scheduling loop가 새 sample을 뽑을 수는 있지만, 그것은 같은 group의 continuation이 아니다.
 8. HPT disabled path에는 이 drop policy를 적용하지 않는다.
-9. v1에서는 별도 metric을 추가하지 않고 console log만 남긴다.
+9. v1에서는 학습 semantics를 바꾸지 않는 진단 metadata만 남긴다. `TokenOutput.extra_fields`, WebOSGym assistant turn trace, `infra_abort_details/events`, rollouter drop log에 server/request/input-size/timing 정보를 기록한다.
 ```
 
-구현상 WebTool agent loop는 SGLang `stop_reason`이 `abort` 또는 `aborted`이면 exported metadata에 `infra_abort=True`를 남깁니다. `FullyAsyncRollouter._process_single_sample_streaming()`은 HPT가 켜져 있고 generated prompt group 안에 `infra_abort=True` row가 하나라도 있으면 `HptRolloutGate` 호출 전에 prompt group 전체를 drop합니다. 이 drop은 `MessageQueue`에 들어가지 않으므로 `HptBatchAssembler`, trainer, actor loss는 abort 의미를 알 필요가 없습니다. console에는 `[FullyAsyncRollouter] Dropped infra-aborted sample group ... before HPT gate and queue put` 로그만 남깁니다.
+구현상 `AsyncLLMServerManager.generate()`는 반환 `TokenOutput.extra_fields`에 `rollout_server_id`, `rollout_request_id`, `rollout_request_instance_id`, `rollout_prompt_token_count`, `rollout_image_count`, `rollout_video_count`, `rollout_remote_generate_ms`를 붙입니다. WebTool agent loop는 SGLang `stop_reason`이 `abort` 또는 `aborted`이면 `infra_abort=True`와 함께 `infra_abort_details/events`를 남기고, assistant turn의 `generation` trace에도 같은 진단 필드를 기록합니다. `FullyAsyncRollouter._process_single_sample_streaming()`은 HPT가 켜져 있고 generated prompt group 안에 `infra_abort=True` row가 하나라도 있으면 `HptRolloutGate` 호출 전에 prompt group 전체를 drop합니다. 이 drop은 `MessageQueue`에 들어가지 않으므로 `HptBatchAssembler`, trainer, actor loss는 abort 의미를 알 필요가 없습니다. console에는 `[FullyAsyncRollouter] Dropped infra-aborted sample group ... before HPT gate and queue put` 로그와 함께 `abort_rows`, 첫 abort의 server/image/timing 정보를 남깁니다.
 
 이전의 "zero-response RL row를 neutral training row로 허용"하는 방식은 쓰지 않습니다. HPT assembler와 rollout sample validation은 supervised response token이 없는 row를 계속 fail-closed로 봅니다.
 
@@ -1351,6 +1609,7 @@ Decision: SGLang abort handling in HPT v1
 
 - 빈 assistant output이 다시 나오는 경우 `generation.response_token_count=0`인지 확인합니다.
 - `generation.stop_reason`이 즉시 EOS/stop인지, abort류인지, 또는 `None`인지 확인합니다.
+- abort류이면 `generation.server_id`, `generation.request_instance_id`, `generation.image_count`, `generation.remote_generate_ms`, `infra_abort_details`를 함께 확인합니다.
 - 깨진 tool call이면 `model_output_text`, `tool_calls_raw`, `parse_error`에 남아야 합니다. 빈 generation이면 parser 이전 단계 문제로 봅니다.
 - `sample_0_32`와 같은 materialize crash가 재발하지 않는지 확인합니다.
 - `stop_reason="abort"` row가 HPT gate 전에 group drop으로 빠지고 queue에 들어가지 않는지 확인합니다.
@@ -1473,13 +1732,124 @@ hpt/system_stop_positive_adv_rows
 25. 다음: smoke clean-stop과 budget guard 정리. `rollout.total_rollout_steps`를 48 또는 52처럼 `required_samples`의 배수로 맞추고, accepted `τ*`의 processor 기준 response length/image budget preflight를 추가합니다. 현재 일부 SFT row가 `data.max_response_length=51200`보다 길어 장기 run 전에 명시적인 accept/reject 또는 max length 조정 기준이 필요합니다.
 26. 다음: RL branch gradient smoke와 장기 RL run 안정성 검증. 현재 RL-only batch의 zero loss는 같은 prompt group 내 reward가 모두 같아 GRPO advantage가 0이 된 결과로 보입니다. RL branch까지 non-zero gradient를 확인하려면 같은 `rollout.n=8` group 안에 success/failure가 섞이는 prompt를 smoke set에 포함해야 합니다.
 27. 다음: `tau_star_457` 재실행 후 `trajectory.jsonl`의 `generation` field와 trainer dump를 함께 검수합니다. 빈 response가 다시 발생하면 SGLang stop reason과 effective `max_new_tokens`를 기준으로 즉시 EOS, infra abort, budget 문제를 분리합니다.
-28. 완료: `tau_star_457` long run의 낮은 rollout GPU util 원인을 재분석했습니다. 최종 원인은 SGLang capacity 부족이 아니라 `rollout.n=8` prompt-group barrier, staleness pause, 누적 screenshot 15-22장 VLM 입력, 긴 multi-turn/straggler trajectory가 합쳐진 upstream request 공급 부족입니다. `max_num_seqs`/`max_num_batched_tokens` 축소는 root fix가 아니라 안정화용 보조 knob로만 봅니다.
-29. 다음: GPU util 개선을 위한 계측을 먼저 고정합니다. `generate_enter/done`, `tool_enter/done`, `prompt_build_enter/done`, `image_span_count`, `server_id`, `sample_id`/`prompt_uid`/trajectory id, output token 수, per-group first-to-last completion gap, stranded completed trajectory 수를 같은 window에서 비교할 수 있어야 합니다.
-30. 다음: 구조 개선은 `trajectory-level scheduling + prompt-level accumulator`로 설계합니다. queue/trainer에는 계속 prompt-level `RolloutSample`만 넣고, group 내부 trajectory 완료 시 실행 slot을 즉시 반환하도록 rollouter 앞단 accumulator를 둡니다. partial group을 queue에 넣는 방식은 HPT/GRPO 계약을 바꾸므로 v1 기본 해결책으로 두지 않습니다.
+28. 진행 중: `tau_star_457` long run의 낮은 rollout GPU util 원인을 재분석했습니다. SGLang capacity 부족이 아니라 upstream request 공급 부족이라는 큰 방향은 유지하되, 2026-06-19 추가 추적에서 더 직접적인 원인으로 `parameter sync -> SGLang abort -> HPT infra-abort group drop -> learner queue starvation` 경로를 확인했습니다. 기존의 `rollout.n=8` prompt-group barrier, 누적 screenshot 15-22장 VLM 입력, 긴 multi-turn/straggler trajectory는 이 손실을 증폭하는 요인입니다. `max_num_seqs`/`max_num_batched_tokens` 축소는 root fix가 아니라 안정화용 보조 knob로만 봅니다.
+   2026-06-19 17:05:17-17:06:23에 live run을 2초 간격으로 샘플링한 결과, trainer GPU 0-3은 전체 window에서 0%였고 rollout GPU 4-7만 짧은 burst로 90-100%까지 튀었다가 대부분 0%로 떨어졌습니다. 같은 66초 동안 nohup log delta는 `ServerPayload=39`, `UnitTrace=1`, `Loop collection completed=0`, `global_steps=0`, `Dumped generations=0`이었습니다. 즉 이 구간은 새 학습 batch가 도착하지 않았고, 대부분은 이미 나온 action을 WebOSGym에 적용하는 중간 구간이며, 다음 VLM generate가 발생할 때만 rollout GPU가 순간적으로 켜진 상태입니다.
+   따라서 `active_tasks_size=12`는 GPU generate가 12개 살아 있다는 뜻이 아닙니다. 현재 코드에서 active task는 `rollout.n=8` trajectory 전체를 `asyncio.gather`로 끝까지 기다리는 prompt group입니다. group 내부 trajectory가 WebOSGym action, screenshot/observation, prompt rebuild, tool parsing, 또는 straggler wait 상태에 있어도 active slot을 점유합니다. 그래서 `monitor/active_tasks_size=12`, `mq_queue_size=0`, `pending_queue_size=128`이 동시에 찍히면서도 GPU util이 0%에 가까울 수 있습니다.
+   Trainer/rollouter overlap도 현재 run에서는 거의 실현되지 않습니다. step metric 기준 `timing_s/update_actor`는 step 1에서 96.0초, step 2에서 102.4초였지만 `timing_s/gen`은 각각 3891.1초, 2399.2초였습니다. 여기서 trainer의 `gen`은 실제 trainer GPU generation이 아니라 `_get_samples_from_queue()` 대기 시간입니다. 따라서 trainer GPU duty cycle은 대략 2-4%이고, 대부분의 시간은 rollouter queue starvation을 기다립니다. 현재 구조의 fully async 이점은 이 run에서는 사실상 거의 살아나지 못하고 있습니다.
+29. 부분 완료: GPU util 개선을 위한 abort/drop 계측을 먼저 고정했습니다. `AsyncLLMServerManager.generate()`는 `TokenOutput.extra_fields`에 `rollout_server_id`, `rollout_request_id`, `rollout_request_instance_id`, prompt/image/video count, remote generate latency를 붙입니다. WebTool agent loop는 assistant turn `generation` trace와 `infra_abort_details/events`에 같은 정보를 남깁니다. HPT rollouter의 infra-abort drop log는 `abort_rows`, `zero_response_abort_rows`, 첫 abort의 server/image/timing 정보를 출력합니다. 아직 남은 계측은 `generate_enter/done`, `tool_enter/done`, `prompt_build_enter/done`, per-group first-to-last completion gap, stranded completed trajectory 수를 같은 window에서 비교하는 부분입니다.
+30. 다음: 구조 개선은 두 단계로 나눕니다. 먼저 `partial_rollout=False`에서 parameter sync가 active SGLang request를 abort/drop하지 않도록 sync 전 drain 또는 sync-safe pause 계약을 명확히 해야 합니다. 그 다음 `trajectory-level scheduling + prompt-level accumulator`를 설계합니다. queue/trainer에는 계속 prompt-level `RolloutSample`만 넣고, group 내부 trajectory 완료 시 실행 slot을 즉시 반환하도록 rollouter 앞단 accumulator를 둡니다. partial group을 queue에 넣는 방식은 HPT/GRPO 계약을 바꾸므로 v1 기본 해결책으로 두지 않습니다.
 31. 다음: known-bad `web_osgym_window_enable=True` path를 쓰지 않고, generation input boundary에서 안전한 screenshot 상한 또는 샘플링을 설계합니다. 목표는 `AgentLoopOutput`/materialization 계약을 깨지 않으면서 후반 VLM call의 image span을 줄이는 것입니다.
 32. 완료: `tau_star_457` long run의 학습 신호를 점검했습니다. SFT/RL route, mixed assembly, old-logprob anchor, rollout-correction exclusion, actor backward/update는 의도대로 동작했습니다. `score/sum`은 SFT pseudo reward가 섞인 training metric이므로 환경 성공률로 해석하지 않습니다.
 33. 현재 유지: 성공 RL trajectory 안의 invalid tool token이나 `FAIL` token이 양의 advantage를 받을 수 있는 현상은 RL sequence-level credit assignment의 noise로 보고 당장 hard gate를 넣지 않습니다. 대신 `score/rl_env_only`, `hpt/invalid_tool_positive_adv_rows`, `hpt/model_fail_positive_adv_rows` 같은 metric으로 장기 run에서 비중을 추적합니다.
-34. 완료: rollout supply control을 2-knob 구조로 분리했습니다. `async_training.max_inflight_prompt_groups`는 started/in-flight prompt group cap이고, `async_training.max_completed_prompt_groups`는 trainer를 기다리는 완료 prompt group cap입니다. 새 키가 없으면 legacy behavior를 유지합니다. 새 HPT 런처는 Stage A로 `32/16`을 사용하며, completed budget을 넘은 prompt group은 HPT gate와 queue put 전에 console log를 남기고 drop합니다.
+34. 완료: rollout supply control을 2-knob 구조로 분리했습니다. `async_training.max_inflight_prompt_groups`는 started/in-flight prompt group cap이고, `async_training.max_completed_prompt_groups`는 trainer를 기다리는 완료 prompt group cap입니다. 새 키가 없으면 legacy behavior를 유지합니다. `32/24` run은 `max_concurrent_trajectories=256`으로 SurfGym allocator capacity를 초과해 `Deadline exceeded in allocate`로 종료되었습니다. 새 HPT 런처는 4차 recovery profile로 `12/24`를 사용하며, completed budget을 넘은 prompt group은 HPT gate와 queue put 전에 console log를 남기고 drop합니다.
+35. 완료: abort/drop 진단 계측 테스트를 보강했습니다. targeted 테스트는 `test_web_tool_agent_loop_on_cpu.py::test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop`, `test_fully_async_rollouter_on_cpu.py::test_process_single_sample_streaming_drops_infra_aborted_hpt_group_before_gate_and_queue`, `tests/skd/test_async_skd_replica_events.py`가 통과했습니다. `/usr/bin/python`은 `omegaconf`가 없어 pytest collection 전에 실패했으므로, 검증은 기존 실험 환경인 `/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python`으로 수행했습니다.
+36. 진행 중: 2026-06-19 17:10 기준으로 live run의 병목 우선순위를 다시 정리했습니다. 현재 `FullyAsyncRollouter` monitor는 `active_tasks_size=12`, `completed_samples=3`, `required_samples=4`, `mq_queue_size=0`, `pending_queue_size=128` 상태를 반복합니다. 동시에 trainer GPU 0-3은 0%이고 rollout GPU 4-7만 burst성으로 사용됩니다. 즉 trainer가 "다음 학습 batch를 만들기 위한 마지막 1개 prompt group"을 기다리는 동안 rollout은 남은 active group들만 부분적으로 진행하고 있습니다.
+37. 진행 중: `trajectory-level scheduling`만이 아니라, **group barrier가 이미 완료된 trajectory를 대량으로 묶어 두는 현상**이 직접 확인됐습니다. 현재 열린 12개 group 안에는 이미 끝났지만 trainer로 못 넘어가는 trajectory가 `27개` 있습니다. 이는 `3개 이상 prompt group`에 해당하는 완료분이 straggler 때문에 회수되지 못하고 있다는 뜻입니다. 대표적으로 `step_64`, `step_67`은 `7/8`이 끝났는데 마지막 1개 open trajectory 때문에 수분째 slot을 점유하고 있습니다.
+38. 진행 중: 일부 straggler는 단순히 "느린 환경 action"이 아니라 **다음 turn generate로 못 넘어간 채 장시간 정지**해 있습니다. summary가 없는 open trajectory 중 `70개`는 마지막 기록이 모두 정상 `assistant_turn`이며 `generation.stop_reason='stop'`입니다. 이 open-stop trajectory들의 파일 업데이트 age는 평균 `93.9s`, p90 `305s`입니다. 더 오래된 사례는 `500~600s` 이상 업데이트가 없습니다. 즉 한 turn은 끝났지만 그 다음 turn로 이어지지 못하고 group completion을 막는 trajectory가 실제로 존재합니다.
+39. 진행 중: **trajectory inflation**은 util 저하의 실질적 증폭 요인입니다. 완료 trajectory 514개 기준으로 `invalid_action_count > 0`인 row가 `254개`로 약 `49%`입니다. 이 중 대부분은 완전히 엉뚱한 행동이 아니라 parser가 쉽게 복구 가능한 두 패턴입니다: `TYPE` alias 사용 `209회`, `TYPING`에서 `<parameter=text>` 없이 본문만 출력 `237회`. 이런 패턴이 한 번이라도 있는 row는 평균 turn 수가 `15.4`, 없는 row는 `7.71`로 거의 두 배입니다. open row에서도 invalid row 평균 turn은 `11.73`, clean row는 `9.81`입니다. 즉 invalid-action recovery loop가 group 완료 시간을 눈에 띄게 늘립니다.
+40. 진행 중: **장문 reasoning/tool-call generation**도 straggler를 만드는 별도 축입니다. 전체 assistant turn 6806개에서 `response_token_count` p50은 `286`, p95는 `845`지만 p99는 `6320`, max는 `8192`입니다. open trajectory 중에도 `6330`, `5891`, `4280` token 같은 단일 assistant turn이 확인됐습니다. 현재 prompt는 action-only를 요구하지만 실제 output에는 장문의 `<think>` reasoning이 그대로 포함됩니다. `max_assistant_response_tokens=8192`와 결합되면 소수 trajectory가 한 turn에서 수천 토큰을 소비하며 group 전체를 오래 붙잡습니다.
+41. 진행 중: **parameter sync abort/drop 손실도 구조적으로 큽니다.** 현재 log 기준 trainer가 실제로 소비한 prompt group은 `Loop collection completed` 6회 × 4개 = `24개`인데, `Dropped infra-aborted sample group`은 `25개`입니다. 즉 sync 시점에 거의 trainer가 먹은 양과 비슷한 수의 group이 통째로 버려지고 있습니다. `partial_rollout=False`에서 `CheckpointEngineManager.update_weights()`가 모든 replica에 `abort_all_requests()`를 호출하는 현재 계약은 queue starvation을 완화하는 게 아니라 오히려 누적합니다.
+42. 진행 중: **CPU 자체는 현재 본 병목이 아닙니다.** 17:13 시점 시스템 CPU idle은 약 `78%`였고, agent loop worker 4개는 거의 sleeping 상태였습니다. 반면 SGLang scheduler 프로세스는 CPU를 사용하고 있었고 rollout GPU는 burst성으로만 켜졌습니다. 따라서 지금은 "CPU 부족"보다는 "학습 batch 단위와 trajectory 진행 방식이 queue를 굶기는 구조"가 상위 원인입니다.
+43. 다음: 해결 우선순위는 세 축으로 나눕니다.
+   - A. queue starvation 구조 완화: prompt-group barrier를 깨지 않더라도, 최소한 trainer가 `3/4 completed`에서 장시간 놀지 않게 prompt-level accumulator 또는 partial-ready batching 규약을 재설계해야 합니다.
+   - B. trajectory inflation 억제: action-named schema 대신 bundled `computer` schema + structured decoding(`reasoning=False`, stop=`</tool_call>`)로 옮겨 장문 reasoning과 malformed tool call을 동시에 줄입니다. repo에는 이미 [webgym_rl_tool_config_bundled.yaml](/NHNHOME/OSWorld/WebOSWorld/config/tool_config/webgym_rl_tool_config_bundled.yaml:1)과 `build_qwen_coder_structured_tag_json(..., reasoning=False)` 경로가 있습니다.
+   - C. sync abort 낭비 제거: `partial_rollout=False`에서 unconditional `abort_all_requests()`를 유지하는 한 rollout 생산량의 큰 부분을 계속 버립니다. sync-safe drain 또는 partial-rollout resume 계약 정리가 필요합니다.
+44. 진행 중: `Util=0` 구간이 왜 길게 유지되는지를 설명하는 **timeout 부재 + hung request propagation** 경로를 static analysis로 확인했습니다.
+
+```text
+FullyAsyncRollouter._process_single_sample_streaming()
+  await async_rollout_manager.generate_sequences_single(source_batch)
+    -> FullyAsyncAgentLoopManager.generate_sequences_single()
+       await worker.generate_sequences_for_queue.remote(prompts)
+         -> AsyncLLMServerManager.generate()
+            await server.generate.remote(...)
+              -> SGLangHttpServer.generate()
+                 output = await generate_iterator.__anext__()
+```
+
+핵심은 이 체인 어디에도 실제 deadline이 없다는 점입니다.
+
+- [fully_async_rollouter.py](/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py:703)에서 `generate_sequences_single(...)`를 기다릴 뿐이고, timeout handling은 `httpx.ReadTimeout` unwrap뿐입니다.
+- 하지만 현재 rollout path는 HTTP client timeout이 아니라 actor 내부 direct await 경로입니다. 즉 `timeout_dropped_samples` 경로가 사실상 발동하지 않습니다.
+- [agent_loop.py](/NHNHOME/OSWorld/verl/experimental/agent_loop/agent_loop.py:350)에서 `await server.generate.remote(...)`에도 timeout이 없습니다.
+- [async_sglang_server.py](/NHNHOME/OSWorld/verl/workers/rollout/sglang_rollout/async_sglang_server.py:892)에서 `generate_iterator.__anext__()`는 `_ASYNC_SKD_TRACE >= 2`일 때만 5초 heartbeat loop를 돌고, 기본 경로에서는 그냥 `await awaitable`입니다. heartbeat mode도 로그만 남길 뿐 deadline/cancel은 없습니다.
+
+따라서 어떤 요청이 SGLang tokenizer/scheduler 경계에서 stranded 되면:
+
+```text
+assistant_turn 마지막 event는 이미 trajectory.jsonl에 기록됨
+-> 다음 generate는 로그 없이 무기한 대기 가능
+-> 해당 trajectory가 속한 prompt group은 끝나지 않음
+-> active_tasks_size는 줄지 않음
+-> 새 prompt group 투입이 막힘
+-> 특정 시점에는 실제 GPU generation request가 0개
+-> rollout GPU util = 0, trainer GPU util = 0
+```
+
+이건 현재 live run과도 맞습니다.
+
+- 60초 샘플링에서 `all_rollout_zero_ratio = 0.467`, `all_trainer_zero_ratio = 1.0`, `all_zero_ratio = 0.467`이었습니다.
+- 같은 60초 동안 `Loop collection completed = 0`, `global_steps = 0`, `Dumped generations = 0`이었습니다.
+- 동시에 오래 열린 open trajectory 다수의 마지막 기록은 정상 `assistant_turn` + `generation.stop_reason='stop'`이며, 파일 update age가 `500~600s`까지 벌어진 사례가 있습니다.
+
+즉 `Util=0` 다수 구간은 "GPU가 느리게 일하는 중"이 아니라, **active slot은 찬 상태인데 in-flight generation request가 실제로는 0개가 되어 버리는 구조**로 설명됩니다. 이걸 가능하게 하는 핵심 static bug/contract hole은 `generate` 경로 전반의 deadline 부재입니다.
+
+추가로, 현재 coverage 불균형도 이 가설을 강하게 뒷받침합니다.
+
+- [test_vllm_abort.py](/NHNHOME/OSWorld/tests/workers/rollout/rollout_vllm/test_vllm_abort.py:1)는 abort 후 `timeout_count == 0`과 `aborted_count + completed_count == NUM_PROMPTS`를 명시적으로 검증합니다. 즉 vLLM abort 경로는 "모든 generate future가 반드시 종료된다"는 계약을 테스트로 보장합니다.
+- 반면 SGLang 쪽에는 같은 수준의 abort-completion 보장이 없습니다. [test_special_server_adapter.py](/NHNHOME/OSWorld/tests/checkpoint_engine/test_special_server_adapter.py:1)는 partial rollout resume 여부와 `stop_reason in ('abort', 'aborted')` 같은 semantics만 검증하지, abort 후 모든 in-flight request가 bounded time 안에 반드시 resolve되는지까지는 잡지 않습니다.
+
+현재 live run 증상은 precisely 이 gap과 맞습니다.
+
+```text
+parameter sync
+-> sglang abort_all_requests()
+-> 일부 request는 abort row로 반환되어 group drop
+-> 일부 request는 response 없이 hang
+-> upper layer에는 deadline이 없어 active task로 영구 잔류
+-> active_tasks_size는 높게 유지
+-> 새 group 보충 불가
+-> generation request가 완전히 끊긴 구간에서는 rollout util = 0
+-> trainer는 completed_samples < required_samples 라서 util = 0
+```
+
+따라서 현재 0 util majority를 가장 정확히 설명하는 원인은 단순한 "straggler가 느리다"가 아니라, **SGLang abort/return 계약이 upper-layer timeout 없이 fully async group scheduler에 연결되어 있어 hung future 하나가 active slot을 무기한 점유할 수 있는 구조**입니다.
+
+45. 진행 중: `rollout.n=8` group 내부 trajectory가 실제로는 거의 독립적으로 퍼지지 않고 **phase-synchronized clone wave**처럼 움직인다는 정황도 강합니다. 현재 fully async rollout은 같은 prompt/task를 8개 복제한 뒤 [agent_loop.py](/NHNHOME/OSWorld/verl/experimental/agent_loop/agent_loop.py:1217)에서 한꺼번에 `asyncio.gather()`로 시작합니다. 이 구조 자체에 그룹 내부 stagger/jitter가 없습니다. open group의 latest trace를 보면 turn 분산이 매우 작습니다.
+
+```text
+step_66 open turns = [18, 18, 18]         std = 0.00
+step_70 open turns = [16, 16, 17, 16]     std = 0.43
+step_63 open turns = [19, 18, 18, 20, 20] std = 0.89
+step_76 open turns = [2, 2, 3, 2, 2, 2, 2, 2] std = 0.33
+```
+
+즉 같은 prompt group 안 8개 rollout이 대체로 비슷한 assistant turn 수와 비슷한 단계에 머뭅니다. 이 말은 generate phase도 비슷한 시점에 몰리고, 그 다음 tool/action/screenshot phase도 비슷한 시점에 몰린다는 뜻입니다. active prompt group 수가 12개 수준이면, 여러 group이 동시에 non-GPU phase에 들어가는 순간 전체 rollout GPU util이 0으로 떨어질 수 있습니다.
+
+이건 단순한 action latency 문제보다 더 구조적입니다.
+
+```text
+same prompt x8 clone group
+-> same initial screenshot / same instruction / similar model policy
+-> similar response length and similar tool/action sequence
+-> group 내부 trajectories가 거의 같은 phase로 진행
+-> generate burst와 tool/action trough가 파동처럼 발생
+-> active group 수가 적으면 trough 구간에서 rollout util이 0%
+```
+
+따라서 현재 `0 util majority`는 아래 두 축이 함께 설명합니다.
+
+```text
+A. sync 시점:
+   global pause + abort + reader-lock drain 문제
+   => 완전 blackout 가능
+
+B. sync가 아닌 평시:
+   clone group phase synchronization + group barrier + small active group count
+   => generate burst 사이의 trough에서 rollout util 0
+```
+
+이 관점에서는 단순히 "trajectory가 많으니 몇 개는 항상 generate 중일 것"이라는 직관이 성립하지 않습니다. 현재는 `trajectory 수`보다 `독립 phase 수`가 훨씬 작고, 실제 독립 단위는 개별 trajectory가 아니라 거의 prompt group wave에 가깝습니다.
 
 이 순서가 좋은 이유는 앞 단계가 뒤 단계의 입력 계약을 고정하기 때문입니다. 특히 `τ*` materialized row와 mixed batch schema가 먼저 안정되어야 loss를 제대로 만들 수 있습니다.
 
@@ -1536,3 +1906,26 @@ bash -n WebOSWorld/run_smoke_qwen35_webgym_fully_async_hpt_tool_veomni.sh
 가장 중요한 설계 선택은 **SFT를 별도 trainer로 보내지 않는 것**, **queue를 바꾸지 않는 것**, **기존 `DataProto`/`response_mask`/`AgentLoopOutput` 재료를 재사용하는 것**입니다. 이 방향이면 코드베이스의 fully async 기조를 유지하면서 HPT만 필요한 곳에 들어갑니다.
 
 구현 중 가장 먼저 고정해야 할 계약은 “actor에 도달하는 RL row와 SFT row가 완전히 같은 `DataProto` schema를 가진다”입니다. 이 계약이 안정되면 gate, advantage, loss는 상대적으로 좁은 변경으로 얹을 수 있습니다.
+
+41. 2026-06-19 추가 정량화 결과, `WebOSGym action -> screenshot -> await asyncio.sleep(1)`는 분명한 고정 비용이지만 **현재 수준의 낮은 rollout util을 단독으로 설명하지는 못합니다.** 완료 dump 563개 기준 `executed_action_count`는 sample당 mean `11.5`, p90 `22`, p95 `24`였습니다. 즉 screenshot hard floor는 sample당 최소 `11.5초`, 8-clone prompt group당 평균 최소 `92초`를 강제합니다. 하지만 현재 run에서 본 prompt-group walltime은 이미 수백~수천 초대이므로, 이 1초 floor만으로 지금의 긴 idle window를 설명하기에는 부족합니다. 결론적으로 screenshot sleep은 **확정된 손실**이지만, 지금 util 문제의 **단독 root cause**는 아닙니다.
+
+42. 같은 날 30초 live 샘플링에서 rollout GPU 4개는 대부분의 초에 **1개만 90~100% 근처로 돌고 나머지 3개는 0%**였습니다. 같은 window에서 `ServerPayload` 증가량은 총 `10개`, 평균 `0.33/s`였고, `26/30초`는 payload 증가가 아예 없었습니다. 즉 이 구간은 “모든 trajectory가 action 후 screenshot 1초 sleep을 반복해서 GPU가 쉰다”기보다, **동시에 generate 중인 요청 수 자체가 너무 적어서 한 시점에 1개 replica만 바쁜 상태**에 더 가깝습니다. 더 중요한 점은 active GPU가 한 서버에 고정되지 않고 `GPU5/7 -> GPU7 -> GPU6`처럼 옮겨 다녔다는 것입니다. 따라서 현재 증거는 “특정 replica에 영구적으로 핀된 skew”보다는 **global request 공급이 희소해서 그때그때 1개 replica만 잡히는 상태**를 지지합니다.
+
+43. 현재 run에서 더 직접적인 원인은 **장문 assistant generation + 적은 동시 generation 수**입니다. WebOSGym trajectory dump 7301 assistant turn 기준:
+   - `prompt_token_count`: mean `2349.8`, p95 `2507`, max `2794`
+   - `response_token_count`: mean `467.7`, p95 `892`, max `8192`
+   - sample 총 generated tokens: mean `5503`, p90 `12357`, p95 `14076`, max `20329`
+
+   즉 입력 텍스트 길이 자체보다, **각 turn에서 모델이 길게 reasoning/tool-call 출력을 뱉는 현상**이 더 큽니다. 현재 30초 live 샘플에서 action payload가 거의 없는데도 특정 rollout GPU 하나가 90~100%로 오래 살아 있던 것은, 바로 이런 **long generation turn 하나가 server 하나를 길게 점유**하는 그림과 맞습니다.
+
+44. 따라서 현재 util 저하의 더 정확한 원인 순서는 아래입니다.
+
+```text
+prompt-group active slot 12개
+-> clone phase coupling 때문에 실제로 동시에 generate에 들어가는 trajectory 수는 매우 적음
+-> 그 소수 trajectory는 turn당 수백~수천 token까지 길게 생성함
+-> 그 순간 rollout GPU는 1개 replica만 강하게 바쁘고 나머지는 0%
+-> action 이후 screenshot 1초 floor는 다음 generate 재진입을 늦춰 이 희소성을 더 악화시킴
+```
+
+즉 screenshot sleep은 **amplifier**이고, 현재 더 직접적인 병목은 **trajectory-level 독립 generation 공급이 부족한 상태에서 장문 generation이 한 replica를 오래 붙잡는 구조**입니다.

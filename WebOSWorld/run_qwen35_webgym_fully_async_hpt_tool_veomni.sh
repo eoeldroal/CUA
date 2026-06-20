@@ -135,14 +135,14 @@ HPT_TRAINER_ARGS=(
 
 HPT_ASYNC_ARGS=(
     async_training.staleness_threshold=1.0
-    async_training.trigger_parameter_sync_step=2
+    async_training.trigger_parameter_sync_step=4
     async_training.require_batches=1
 
     # Decouple rollout supply from trainer backlog. With rollout.n=8 this keeps
-    # up to 32 prompt groups in flight while allowing only 16 completed prompt
+    # up to 12 prompt groups in flight while allowing only 24 completed prompt
     # groups to wait for learner consumption.
-    async_training.max_inflight_prompt_groups=32
-    async_training.max_completed_prompt_groups=16
+    async_training.max_inflight_prompt_groups=12
+    async_training.max_completed_prompt_groups=24
 
     # Changed from the regular RL launcher's partial_rollout=True. HPT v1 keeps
     # one RolloutSample as one prompt's rollout.n group from a single submission,

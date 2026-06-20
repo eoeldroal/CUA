@@ -181,6 +181,65 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
         )
         agent_data.extra_fields["web_osgym_assistant_turns"] = turns
 
+    @staticmethod
+    def _safe_payload_count(payload: Any) -> int:
+        if payload is None:
+            return 0
+        try:
+            return len(payload)
+        except TypeError:
+            return 1
+
+    def _build_generation_diagnostics(
+        self,
+        agent_data: AgentData,
+        *,
+        generation_inputs: _WebOsGymGenerationInput,
+        request_prompt_ids: list[int],
+        output: TokenOutput,
+        effective_sampling_params: dict[str, Any],
+        response_start: int,
+        response_end: int,
+    ) -> dict[str, Any]:
+        extra_fields = output.extra_fields or {}
+        return {
+            "prompt_token_count": len(request_prompt_ids),
+            "response_token_count": max(0, int(response_end) - int(response_start)),
+            "max_new_tokens": effective_sampling_params.get("max_new_tokens"),
+            "stop_reason": output.stop_reason,
+            "num_preempted": output.num_preempted,
+            "image_count": self._safe_payload_count(generation_inputs.images),
+            "video_count": self._safe_payload_count(generation_inputs.videos),
+            "window_used": generation_inputs.window_used,
+            "server_id": extra_fields.get("rollout_server_id"),
+            "request_id": agent_data.request_id,
+            "request_instance_id": extra_fields.get("rollout_request_instance_id"),
+            "remote_generate_ms": extra_fields.get("rollout_remote_generate_ms"),
+            "global_steps": extra_fields.get("global_steps"),
+            "min_global_steps": extra_fields.get("min_global_steps"),
+            "max_global_steps": extra_fields.get("max_global_steps"),
+        }
+
+    def _record_generation_abort(
+        self,
+        agent_data: AgentData,
+        *,
+        diagnostics: dict[str, Any],
+    ) -> None:
+        abort_details = {
+            **diagnostics,
+            "assistant_turn": int(agent_data.assistant_turns) + 1,
+            "task_id": agent_data.extra_fields.get("web_osgym_task_id"),
+            "sample_uid": agent_data.extra_fields.get("web_osgym_sample_uid"),
+            "session_id": agent_data.extra_fields.get("web_osgym_session_id"),
+        }
+        agent_data.extra_fields["infra_abort"] = True
+        agent_data.extra_fields["infra_abort_details"] = abort_details
+        events = list(agent_data.extra_fields.get("infra_abort_events") or [])
+        events.append(abort_details)
+        agent_data.extra_fields["infra_abort_events"] = events
+        logger.warning("[WebOsGymTool][GenerationAbort] %s", abort_details)
+
     def _update_latest_web_osgym_assistant_turn_actions(
         self,
         agent_data: AgentData,
@@ -952,8 +1011,6 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
                 image_data=generation_inputs.images,
                 video_data=generation_inputs.videos,
             )
-        if output.stop_reason in ("abort", "aborted"):
-            agent_data.extra_fields["infra_abort"] = True
         if agent_data.metrics.get("num_preempted") is None:
             agent_data.metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1
         else:
@@ -980,6 +1037,17 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
 
         latest_step_idx = int((agent_data.extra_fields.get("web_osgym_steps") or [{}])[-1].get("step_idx", 0))
         response_text = self._decode_response_text(agent_data.response_ids)
+        generation_diagnostics = self._build_generation_diagnostics(
+            agent_data,
+            generation_inputs=generation_inputs,
+            request_prompt_ids=request_prompt_ids,
+            output=output,
+            effective_sampling_params=effective_sampling_params,
+            response_start=response_start,
+            response_end=len(agent_data.response_mask),
+        )
+        if output.stop_reason in ("abort", "aborted"):
+            self._record_generation_abort(agent_data, diagnostics=generation_diagnostics)
         self._record_web_osgym_assistant_turn(
             agent_data,
             observation_step_idx=latest_step_idx,
@@ -987,13 +1055,7 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
             response_end=len(agent_data.response_mask),
             response_text=response_text,
             actions=[],
-            generation={
-                "prompt_token_count": len(request_prompt_ids),
-                "response_token_count": len(agent_data.response_ids),
-                "max_new_tokens": effective_sampling_params.get("max_new_tokens"),
-                "stop_reason": output.stop_reason,
-                "num_preempted": output.num_preempted,
-            },
+            generation=generation_diagnostics,
         )
 
         active_tools = getattr(agent_data, "_active_tools", self.tools)

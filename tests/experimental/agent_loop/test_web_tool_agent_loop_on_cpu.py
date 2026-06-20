@@ -663,7 +663,14 @@ def test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop():
                 log_probs=[],
                 num_preempted=0,
                 stop_reason="abort",
-                extra_fields={"global_steps": 3},
+                extra_fields={
+                    "global_steps": 3,
+                    "min_global_steps": 2,
+                    "max_global_steps": 3,
+                    "rollout_server_id": "student-replica-0",
+                    "rollout_request_instance_id": "request-instance-0",
+                    "rollout_remote_generate_ms": 123.4,
+                },
             )
 
     class _NoToolParser:
@@ -691,6 +698,9 @@ def test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop():
 
         agent_data = _agent_data(_FakeWebTool())
         agent_data.prompt_ids = [100]
+        agent_data.extra_fields["web_osgym_task_id"] = "task-123"
+        agent_data.extra_fields["web_osgym_sample_uid"] = "sample-123"
+        agent_data.extra_fields["web_osgym_session_id"] = 456
         agent_data.extra_fields["web_osgym_env_reward_score"] = 0.0
         agent_data.extra_fields["web_osgym_reward_fetched"] = True
 
@@ -699,7 +709,20 @@ def test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop():
         assert state == AgentState.TERMINATED
         assert agent_data.extra_fields["infra_abort"] is True
         assert agent_data.response_mask == []
-        assert agent_data.extra_fields["web_osgym_assistant_turns"][-1]["generation"]["stop_reason"] == "abort"
+        generation = agent_data.extra_fields["web_osgym_assistant_turns"][-1]["generation"]
+        assert generation["stop_reason"] == "abort"
+        assert generation["prompt_token_count"] == 1
+        assert generation["response_token_count"] == 0
+        assert generation["server_id"] == "student-replica-0"
+        assert generation["request_instance_id"] == "request-instance-0"
+        assert generation["remote_generate_ms"] == 123.4
+        abort_details = agent_data.extra_fields["infra_abort_details"]
+        assert abort_details["task_id"] == "task-123"
+        assert abort_details["sample_uid"] == "sample-123"
+        assert abort_details["session_id"] == 456
+        assert abort_details["server_id"] == "student-replica-0"
+        assert abort_details["response_token_count"] == 0
+        assert agent_data.extra_fields["infra_abort_events"] == [abort_details]
 
     asyncio.run(_run())
 

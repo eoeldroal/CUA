@@ -149,6 +149,18 @@ def _generated_batch_with_infra_abort() -> DataProto:
             "index": np.array([7, 7], dtype=object),
             "task_id": np.array(["task-123", "task-123"], dtype=object),
             "infra_abort": np.array([False, True], dtype=object),
+            "infra_abort_details": np.array(
+                [
+                    None,
+                    {
+                        "server_id": "student-replica-0",
+                        "image_count": 17,
+                        "remote_generate_ms": 123.4,
+                        "response_token_count": 0,
+                    },
+                ],
+                dtype=object,
+            ),
         },
     )
 
@@ -324,6 +336,9 @@ async def test_process_single_sample_streaming_drops_infra_aborted_hpt_group_bef
     assert "Dropped infra-aborted sample group" in captured.out
     assert "sample_abort" in captured.out
     assert "task-123" in captured.out
+    assert "abort_rows=1" in captured.out
+    assert "first_abort_server_id='student-replica-0'" in captured.out
+    assert "first_abort_image_count=17" in captured.out
     assert rollouter.hpt_rollout_gate.calls == []
     assert rollouter.processed_sample_count == 1
     assert rollouter.total_generated_samples == 0

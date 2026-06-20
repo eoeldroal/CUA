@@ -1,4 +1,4 @@
-"""Small Qwen3.7-Max client helpers for WebOSWorld tau* collection."""
+"""OpenAI-compatible teacher client helpers for WebOSWorld tau* collection."""
 
 from __future__ import annotations
 
@@ -6,14 +6,17 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping, cast
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
-DEFAULT_QWEN37_BASE_URL = "https://ws-u5nflb1ueww7lqaw.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
-DEFAULT_QWEN37_MODEL = "qwen3.7-max-2026-06-08"
+DEFAULT_DASHSCOPE_BASE_URL = "https://ws-u5nflb1ueww7lqaw.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+DEFAULT_DASHSCOPE_MODEL = "qwen3.7-max-2026-06-08"
+DEFAULT_LOCAL_SGLANG_BASE_URL = "http://127.0.0.1:30000/v1"
+DEFAULT_LOCAL_SGLANG_MODEL = "nvidia/Qwen3.5-397B-A17B-NVFP4"
 CANONICAL_DASHSCOPE_ENV = "DASHSCOPE_API_KEY"
 WORKSPACE_DASHSCAPE_ENV = "DASHSCAPE_API_KEY"
+TauTeacherProvider = Literal["dashscope", "sglang"]
 
 
 def _read_env_file(env_file: str | os.PathLike[str] | None) -> dict[str, str]:
@@ -55,11 +58,55 @@ def load_dashscope_api_key(
     )
 
 
+def normalize_tau_teacher_provider(provider: str) -> TauTeacherProvider:
+    normalized = provider.strip().lower()
+    if normalized not in {"dashscope", "sglang"}:
+        raise ValueError(f"Unsupported tau teacher provider {provider!r}; expected 'dashscope' or 'sglang'")
+    return cast(TauTeacherProvider, normalized)
+
+
+def default_base_url_for_provider(provider: str) -> str:
+    provider = normalize_tau_teacher_provider(provider)
+    if provider == "sglang":
+        return DEFAULT_LOCAL_SGLANG_BASE_URL
+    return DEFAULT_DASHSCOPE_BASE_URL
+
+
+def default_model_for_provider(provider: str) -> str:
+    provider = normalize_tau_teacher_provider(provider)
+    if provider == "sglang":
+        return DEFAULT_LOCAL_SGLANG_MODEL
+    return DEFAULT_DASHSCOPE_MODEL
+
+
+def resolve_qwen_tau_api_key(
+    *,
+    provider: str,
+    api_key: str | None = None,
+    env_file: str | os.PathLike[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    if api_key:
+        return api_key.strip()
+    provider = normalize_tau_teacher_provider(provider)
+    if provider == "sglang":
+        return "EMPTY"
+    return load_dashscope_api_key(env_file=env_file, environ=environ)
+
+
 def make_chat_completion_extra_body(
     *,
+    provider: str = "dashscope",
     enable_thinking: bool = True,
     preserve_thinking: bool = True,
-) -> dict[str, bool]:
+) -> dict[str, Any]:
+    provider = normalize_tau_teacher_provider(provider)
+    if provider == "sglang":
+        return {
+            "chat_template_kwargs": {
+                "enable_thinking": bool(enable_thinking),
+            },
+        }
     return {
         "enable_thinking": bool(enable_thinking),
         "preserve_thinking": bool(preserve_thinking),
@@ -72,7 +119,7 @@ def _get_field(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
-class Qwen37ToolCall(BaseModel):
+class TauToolCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     type: str = "function"
@@ -97,13 +144,13 @@ class Qwen37ToolCall(BaseModel):
         return {"name": name.strip(), "arguments": arguments}
 
 
-class Qwen37AssistantMessage(BaseModel):
+class TauAssistantMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     role: str = "assistant"
     content: str = ""
     reasoning_content: str | None = None
-    tool_calls: list[Qwen37ToolCall] | None = None
+    tool_calls: list[TauToolCall] | None = None
 
     @field_validator("role")
     @classmethod
@@ -113,7 +160,7 @@ class Qwen37AssistantMessage(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _drop_empty_optional_fields(self) -> Qwen37AssistantMessage:
+    def _drop_empty_optional_fields(self) -> TauAssistantMessage:
         if self.reasoning_content == "":
             self.reasoning_content = None
         if self.tool_calls == []:
@@ -141,7 +188,7 @@ def normalize_openai_tool_call(tool_call: Any) -> dict[str, Any]:
             f"Tool-call arguments for {name!r} must be JSON string or dict, got {type(raw_arguments).__name__}"
         )
 
-    return Qwen37ToolCall.model_validate(
+    return TauToolCall.model_validate(
         {
             "type": call_type,
             "function": {
@@ -155,7 +202,7 @@ def normalize_openai_tool_call(tool_call: Any) -> dict[str, Any]:
 def assistant_message_from_openai_message(message: Any) -> dict[str, Any]:
     tool_calls = _get_field(message, "tool_calls") or []
     normalized_tool_calls = [normalize_openai_tool_call(tool_call) for tool_call in tool_calls]
-    assistant = Qwen37AssistantMessage.model_validate(
+    assistant = TauAssistantMessage.model_validate(
         {
             "role": _get_field(message, "role", "assistant"),
             "content": _get_field(message, "content") or "",
@@ -166,19 +213,21 @@ def assistant_message_from_openai_message(message: Any) -> dict[str, Any]:
     return assistant.model_dump(exclude_none=True)
 
 
-class Qwen37TauClient:
-    """Thin OpenAI-compatible client wrapper for Qwen3.7 tau* collection."""
+class TauTeacherClient:
+    """Thin OpenAI-compatible client wrapper for Qwen tau* collection."""
 
     def __init__(
         self,
         *,
         api_key: str,
-        base_url: str = DEFAULT_QWEN37_BASE_URL,
-        model: str = DEFAULT_QWEN37_MODEL,
+        provider: str = "dashscope",
+        base_url: str = DEFAULT_DASHSCOPE_BASE_URL,
+        model: str = DEFAULT_DASHSCOPE_MODEL,
         timeout: float = 120.0,
     ):
         from openai import OpenAI
 
+        self.provider = normalize_tau_teacher_provider(provider)
         self.model = model
         self.client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
 
@@ -188,6 +237,7 @@ class Qwen37TauClient:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.2,
+        top_p: float = 1.0,
         max_tokens: int = 512,
     ) -> tuple[dict[str, Any], Any]:
         response = self.client.chat.completions.create(
@@ -195,8 +245,9 @@ class Qwen37TauClient:
             messages=messages,
             tools=tools,
             temperature=temperature,
+            top_p=top_p,
             max_tokens=max_tokens,
-            extra_body=make_chat_completion_extra_body(),
+            extra_body=make_chat_completion_extra_body(provider=self.provider),
         )
         message = response.choices[0].message
         return assistant_message_from_openai_message(message), response
@@ -247,22 +298,28 @@ def _smoke_messages(mode: str) -> tuple[list[dict[str, Any]], list[dict[str, Any
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Smoke-test Qwen3.7-Max tau* API contract.")
+    parser = argparse.ArgumentParser(description="Smoke-test the tau* teacher API contract.")
     parser.add_argument("--env-file", default="/NHNHOME/OSWorld/.env")
-    parser.add_argument("--base-url", default=DEFAULT_QWEN37_BASE_URL)
-    parser.add_argument("--model", default=DEFAULT_QWEN37_MODEL)
+    parser.add_argument("--provider", choices=["dashscope", "sglang"], default="dashscope")
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument("--model", default=None)
+    parser.add_argument("--api-key", default=None)
     parser.add_argument("--mode", choices=["text", "tool"], default="tool")
     parser.add_argument("--max-tokens", type=int, default=512)
     parser.add_argument("--temperature", type=float, default=0.2)
+    parser.add_argument("--top-p", type=float, default=1.0)
     args = parser.parse_args()
 
-    api_key = load_dashscope_api_key(env_file=args.env_file)
-    client = Qwen37TauClient(api_key=api_key, base_url=args.base_url, model=args.model)
+    api_key = resolve_qwen_tau_api_key(provider=args.provider, api_key=args.api_key, env_file=args.env_file)
+    base_url = args.base_url or default_base_url_for_provider(args.provider)
+    model = args.model or default_model_for_provider(args.provider)
+    client = TauTeacherClient(provider=args.provider, api_key=api_key, base_url=base_url, model=model)
     messages, tools = _smoke_messages(args.mode)
     assistant, response = client.complete(
         messages=messages,
         tools=tools,
         temperature=args.temperature,
+        top_p=args.top_p,
         max_tokens=args.max_tokens,
     )
     usage = getattr(response, "usage", None)

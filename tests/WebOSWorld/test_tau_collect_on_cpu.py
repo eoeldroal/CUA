@@ -3,8 +3,8 @@ from types import SimpleNamespace
 from PIL import Image
 
 from verl.experimental.agent_loop.web_osgym_protocol import WebOsGymAction
-from WebOSWorld.webgym_rl.qwen37_tau_collect import (
-    Qwen37WebGymTauCollector,
+from WebOSWorld.tau.tau_collect import (
+    WebGymTauCollector,
     image_to_data_url,
     scale_actions_to_screen,
     tau_tool_observation_message,
@@ -105,12 +105,13 @@ class _FakeQwenClient:
             },
         ]
 
-    def complete(self, *, messages, tools, temperature, max_tokens):
+    def complete(self, *, messages, tools, temperature, top_p, max_tokens):
         self.requests.append(
             {
                 "messages": messages,
                 "tools": tools,
                 "temperature": temperature,
+                "top_p": top_p,
                 "max_tokens": max_tokens,
             }
         )
@@ -149,7 +150,7 @@ class _FakeWebGymClient:
 def test_collector_builds_tau_messages_from_realistic_start_action_reward_flow():
     qwen_client = _FakeQwenClient()
     webgym_client = _FakeWebGymClient()
-    collector = Qwen37WebGymTauCollector(
+    collector = WebGymTauCollector(
         qwen_client=qwen_client,
         webgym_client=webgym_client,
         system_prompt="Use tools.",
@@ -211,7 +212,7 @@ def test_collector_builds_tau_messages_from_realistic_start_action_reward_flow()
 def test_teacher_guidance_extends_api_system_prompt_without_polluting_tau_messages():
     qwen_client = _FakeQwenClient()
     webgym_client = _FakeWebGymClient()
-    collector = Qwen37WebGymTauCollector(
+    collector = WebGymTauCollector(
         qwen_client=qwen_client,
         webgym_client=webgym_client,
         system_prompt="Use tools.",

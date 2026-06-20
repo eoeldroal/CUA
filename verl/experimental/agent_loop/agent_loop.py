@@ -358,7 +358,17 @@ class AsyncLLMServerManager:
             )
             remote_ms = (time.monotonic() - remote_t0) * 1000
             if isinstance(output, TokenOutput):
-                output.extra_fields["rollout_server_id"] = server_id
+                output.extra_fields.update(
+                    {
+                        "rollout_server_id": server_id,
+                        "rollout_request_id": request_id,
+                        "rollout_request_instance_id": request_instance_id,
+                        "rollout_prompt_token_count": len(prompt_ids),
+                        "rollout_image_count": len(image_data) if image_data is not None else 0,
+                        "rollout_video_count": len(video_data) if video_data is not None else 0,
+                        "rollout_remote_generate_ms": round(remote_ms, 1),
+                    }
+                )
                 output_tokens = len(output.token_ids)
             else:
                 output_tokens = None
