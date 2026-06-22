@@ -27,6 +27,8 @@ implementation notes into this file.
   staleness, multimodal `tau*`, and prompt-level routing.
 - `document/Plan.md` is the current implementation plan grounded in the veRL
   codebase and should be the main planning reference.
+- `document/qwen35_checkpoint_merge_sglang.md` records the operational FSDP
+  merge, validation, and SGLang launch procedure for Qwen3.5 checkpoints.
 - `run_qwen35_webgym_fully_async_rl_tool_veomni.sh` is the plain fully async RL
   launcher baseline.
 - `run_qwen35_webgym_fully_async_hpt_tool_veomni.sh` is the HPT v1 launcher

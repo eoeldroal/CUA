@@ -820,12 +820,335 @@ pause_generation()이 reader_lock drain을 기다리는 구조
 - 서버별 RUNNING generate task 수
 - 같은 초의 GPU util
 
-## 7. 분석 규율
+## 7. 현재까지 유효했던 해석상 주의점
 
-앞으로는 아래 실수를 금지합니다.
+지금까지의 분석에서 특히 자주 헷갈렸던 지점은 아래입니다.
 
-1. `active_tasks_size`를 GPU generation 개수처럼 해석하지 말 것
-2. screenshot 1초 floor 하나로 모든 현상을 설명하려 하지 말 것
-3. sticky/load balancer를 증거 없이 root cause로 단정하지 말 것
-4. Ray `RUNNING` task를 GPU compute와 동일시하지 말 것
-5. 이미 반박된 가설을 다시 처음부터 반복하지 말 것
+1. `active_tasks_size`를 GPU generation 개수처럼 읽기 쉽다
+2. screenshot 1초 floor 하나로 전체 현상을 설명하고 싶어지기 쉽다
+3. sticky/load balancer를 증거 없이 root cause로 크게 보고 싶어지기 쉽다
+4. Ray `RUNNING` task를 GPU compute와 동일시하기 쉽다
+5. 이미 약해진 가설을 다시 처음부터 반복하기 쉽다
+
+## 8. 2026-06-20 addendum: current low-util symptom needs a narrower explanation
+
+위의 `step 6 -> sync stall -> pause_generation(reader-lock drain)` 분석은 **해당 stall episode 자체**를 설명하는 데에는 여전히 강합니다. 다만 그것을 그대로 일반화해서
+
+```text
+"지금 보이는 rollout GPU util 0% 장기 구간 전체"
+```
+
+의 단일 설명으로 쓰면 과도합니다. 2026-06-20 기준으로는 아래 정정이 필요합니다.
+
+### 8.1 Rejected. “FullyAsyncAgentLoopWorker actor가 사실상 직렬 처리라서 공급이 끊긴다”
+
+이 가설은 `skd-cudnn` 환경에서 직접 반박했습니다.
+
+- 환경: `skd-cudnn`
+- Ray: `2.55.1`
+- 실험: `@ray.remote` async actor 하나에 `await asyncio.sleep(2)` 메서드 4개를 동시에 호출
+- 결과: 총 wall time 약 `2.12s`
+
+즉 async Ray actor 자체가 “한 번에 하나씩만 처리돼서” rollout 공급을 직렬화한다는 해석은 현재 증거와 맞지 않습니다.
+
+따라서 아래 경로:
+
+```text
+FullyAsyncRollouter
+-> FullyAsyncAgentLoopManager.generate_sequences_single()
+-> FullyAsyncAgentLoopWorker.generate_sequences_for_queue()
+```
+
+에서 **worker actor 기본 동시성 부족**을 주원인으로 두면 안 됩니다.
+
+### 8.2 Rejected. “prompt-group barrier 하나만으로 현재의 긴 GPU 0% 구간이 설명된다”
+
+이것도 과소설명입니다.
+
+`rollout.n=8` group barrier와 `asyncio.gather(...)`는 분명히 실제 independent generation wave 수를 줄이는 증폭 요인입니다. 하지만 이것만으로는
+
+```text
+GPU util이 0%로 길게 지속되는 현상
+```
+
+을 충분히 설명하지 못합니다.
+
+이유는 간단합니다.
+
+- barrier 설명만 따르면, 각 prompt group 안에서 적어도 일부 trajectory는 종종 generate 중이어야 합니다.
+- 그런데 실제 관측에서는 **rollout GPU 4개 전체가 동시에 0%로 오래 비는 window**가 반복됩니다.
+
+즉 현재 util 붕괴는 barrier만의 문제가 아니라, **다음 generate 자체가 충분히 빨리/자주 공급되지 않는 상태**를 함께 설명해야 합니다.
+
+### 8.3 low-util은 패턴별로 직접 원인을 분리해야 한다
+
+2026-06-20 기준으로는 “낮은 util”을 하나의 문장으로 설명하면 계속 틀립니다. 먼저 관측 패턴을 나눠야 합니다.
+
+#### Pattern A. rollout GPU 4개가 모두 0%로 길게 비는 window
+
+이 패턴의 더 직접적인 원인은 아래 둘입니다.
+
+1. **sync non-generation window**
+2. **active trajectory들이 동시에 non-generate phase에 몰린 window**
+
+1번은 현재 run에서 결코 작지 않습니다. `logs/nohup/hpt_tau_star_457.log` 기준 `timing_s/param_sync`는:
+
+- `58.0s`
+- `148.9s`
+- `51.7s`
+- `143.6s`
+- `116.6s`
+- `124.1s`
+- ...
+- min `24.2s`
+- max `326.2s`
+
+즉 현재 run에서:
+
+```text
+sleep
+-> update
+-> finalize
+-> wake_up
+-> resume
+```
+
+로 이어지는 sync 구간은 **수십 초 ~ 수백 초**이고, 이 구간은 rollout generate가 실제로 멈춰 있으므로 all-GPU 0% window의 직접 원인으로 충분합니다.
+
+2번도 중요합니다. trajectory는 계속 generate만 하는 것이 아니라:
+
+```text
+짧은 generate burst
+-> tool/action/screenshot
+-> 다음 prompt 구성
+-> 다시 짧은 generate
+```
+
+를 반복합니다. 비슷한 phase로 몰리면 active task 수가 많아도 **그 순간 live generate request 수는 0**일 수 있습니다.
+
+#### Pattern B. rollout GPU 1개만 바쁘고 나머지 3개는 0%
+
+이 패턴의 더 직접적인 원인은:
+
+1. **generate request 공급이 sparse / bursty**
+2. **그 sparse request 중 일부가 long generation으로 한 replica를 길게 점유**
+
+즉 “한 GPU만 90~100% 근처로 오래 바쁘다”는 현상은 오히려
+
+```text
+tool-call 없는 장문 generation
+```
+
+같은 turn과 더 잘 맞습니다.
+
+따라서 아래 두 문장은 다릅니다.
+
+```text
+all-GPU 0% long window
+-> sync window 또는 all-non-generate phase
+
+one-GPU busy / others 0%
+-> sparse supply + long generation
+```
+
+이 둘을 섞어서 설명하면 원인을 계속 잘못 짚게 됩니다.
+
+### 8.4 trajectory 질 저하는 공급 품질을 망치는 상위 원인이다
+
+현재 더 직접적인 상위 문제는 **trajectory 질 자체가 낮아서, 모델이 좋은 다음 generate를 빠르게 이어가지 못하는 것**입니다.
+
+대표 evidence:
+
+- `logs/rollout_data/qwen35_webgym_fully_async_hpt_tool_veomni_20260619_140504/step_24/`
+- family: `spreadsheet_calculate_total_price_2_4___index_274`
+- clone 8개 summary:
+  - turns: `12, 20, 26, 30, 34, 42, 46, 50`
+  - executed actions: `5 ~ 23`
+  - reward: 8개 중 1개만 `1.0`, 나머지는 대부분 `0.0`
+
+특히 아래 clone은 직접적인 반례입니다.
+
+- `spreadsheet_calculate_total_price_2_4___index_274___1502342351`
+- 같은 D3 근처를 `5`번 연속 클릭
+- 그 뒤 `assistant_turn 6`에서 **tool call 없이 8192-token 장문 output**
+- `stop_reason="length"`
+- `termination_reason="system_stop"`
+- reward `0.0`
+
+즉 이 trajectory는:
+
+```text
+짧은 action -> 빠른 다음 generate -> 의미 있는 tool call
+```
+
+사이클로 가지 않고,
+
+```text
+반복 no-op action
+-> 장문 ramble generation
+-> system_stop
+```
+
+로 시간을 씁니다.
+
+하지만 여기서도 표현을 정확히 해야 합니다.
+
+- `tool-call 없는 장문 generation`은 **all-GPU 0%의 직접 원인**이 아닙니다.
+- 오히려 그 순간에는 **특정 rollout GPU 1개를 강하게 바쁘게 만들 가능성**이 큽니다.
+- 반대로 `repeated no-op action`, `invalid progress`, `짧은 generate 뒤 tool/action phase`는 **all-GPU 0% window를 만드는 쪽**에 더 가깝습니다.
+
+즉 “bad trajectory behavior”는 한 종류가 아니라:
+
+```text
+1. one-GPU busy를 만드는 bad behavior
+2. all-GPU idle을 만드는 bad behavior
+```
+
+가 섞여 있습니다.
+
+이런 trajectory가 많으면, active slot 수와 무관하게 **실제 SGLang generate RPC 공급이 성기고 bursty**해집니다.
+
+### 8.5 `timing_s/agent_loop/tool_calls/*`는 parser 시간이 아니다
+
+이 점도 util 해석에서 중요합니다.
+
+`tool_calls` 타이머는 parser micro-cost가 아니라:
+
+- WebOSGym action HTTP round-trip
+- screenshot 포함 응답 수신
+- 이미지 decode
+
+까지 포함합니다.
+
+즉 이 값은 “외부 action/screenshot 왕복 전체 비용”입니다.
+
+current run log 기준 예시:
+
+- `timing_s/agent_loop/tool_calls/mean`
+  - 약 `2.17s`
+  - `5.36s`
+  - `7.45s`
+  - `11.94s`
+  - `14.33s`
+  - `15.54s`
+
+또한 Surfgym runtime에는 screenshot 전 hard-coded `await asyncio.sleep(1)`이 있습니다.
+
+따라서 action/screenshot은 분명 **무시할 수 없는 비용**입니다. 다만 이것도 util 붕괴의 단독 root cause는 아닙니다.
+
+### 8.6 Rejected. “abort가 긴 GPU 0% 구간의 직접 원인이다”
+
+이것도 현재는 과장입니다.
+
+abort의 직접 효과는 더 정확히:
+
+```text
+abort
+-> infra_abort marker
+-> prompt group drop
+-> usable completed sample 감소
+-> learner queue starvation 악화
+```
+
+입니다.
+
+즉 abort는 **sample loss / starvation의 직접 원인**이지,
+
+```text
+all rollout GPUs 0%가 오래 지속되는 현상
+```
+
+자체의 가장 직접적인 원인이라고 쓰면 틀립니다.
+
+현재 코드에서 abort 뒤에는 바로 다음 prompt generate로 재진입하지 않고:
+
+```text
+abort_all_requests
+-> sleep_replicas
+-> weight update
+-> finalize
+-> wake_up_replicas
+-> resume_generation
+```
+
+을 거칩니다. 따라서 abort는 sync non-generation window의 일부이긴 하지만, **긴 idle 자체를 설명하는 단일 원인**은 아닙니다.
+
+### 8.7 Revised explanation for the current low-util windows
+
+2026-06-20 기준으로, 현재 관측된 낮은 util은 아래처럼 정리하는 것이 가장 정확합니다.
+
+```text
+1. active_tasks는 nominal trajectory/task 수이지, live generate request 수가 아니다
+2. sync가 들어간 window에서는 rollout non-generation 구간이 실제로 수십~수백 초 지속될 수 있다
+3. sync 밖에서도 trajectory들은 짧은 generate 뒤 tool/action/screenshot phase에 자주 몰린다
+4. bad trajectory behavior는 next-generate 공급을 sparse / bursty 하게 만든다
+5. sparse burst가 들어갈 때는 특정 rollout GPU 1개만 강하게 바쁠 수 있다
+6. burst 사이의 non-generate 구간에서는 4개 rollout GPU 전체가 동시에 0%에 가까울 수 있다
+7. screenshot 1초 floor와 prompt-group coupling은 이 현상을 더 악화시키는 amplifier다
+```
+
+핵심은:
+
+**지금 util 문제는 단일 원인이 아니라, `긴 sync window`와 `sparse next-generate supply`가 겹쳐서 만들어진다고 보는 것이 현재 가장 정확합니다.**
+
+### 8.8 What remains true from the earlier analysis
+
+아래는 여전히 유효합니다.
+
+- screenshot 1초 floor는 확정 손실이다
+- prompt-group barrier는 공급 희소성을 증폭한다
+- long response / long-lived trajectory는 drain 시간을 늘린다
+- sync/pause_generation(reader-lock drain) 경로는 특정 stall episode에서 매우 강한 원인이다
+- 현재 run에서 sync non-generation wall time은 실제로 작지 않다
+
+다만 아래처럼 쓰면 틀립니다.
+
+```text
+"util이 낮은 이유는 전부 sync stall 때문이다"
+"util이 낮은 이유는 전부 prompt-group barrier 때문이다"
+"util이 낮은 이유는 전부 screenshot 1초 sleep 때문이다"
+"util이 낮은 이유는 전부 abort 때문이다"
+"장문 generation이 많으니 all-GPU util도 항상 높아야 한다"
+```
+
+더 정확히는:
+
+- sync window는 **all-GPU 0%**의 직접 원인 중 하나
+- sparse supply는 **1-GPU busy / all-GPU idle alternating pattern**의 직접 원인
+- abort는 **sample loss / starvation**의 직접 원인
+
+입니다.
+
+### 8.9 현재 시점에서 도움이 되는 체크포인트
+
+이번 분석에서는 아래 구분이 특히 도움이 됐습니다.
+
+1. 지금 보는 window가 `sync형`인가 `non-sync형`인가
+   - sync형: `timing_s/param_sync` long window
+   - non-sync형: sync 없이 all-GPU 0% 또는 1-GPU busy
+2. sync형이면
+   - pause_generation / update / wake_up / resume 쪽을 먼저 보는 것이 설명력이 컸다
+3. non-sync형이면
+   - trajectory가 실제로 다음 generate를 잘 공급하고 있는가
+   - repeated same action
+   - no-op click loop
+   - invalid-action loop
+   - 짧은 generate 뒤 tool/action phase 몰림
+   - tool-call 없는 장문 generation이 one-GPU busy를 만들고 있지는 않은가
+4. 그 다음에 screenshot floor / barrier / image span 같은 amplifier를 보면 해석이 덜 엉켰다
+
+즉 현재 문맥에서는 “active slot 수”나 “group barrier 존재”만으로 GPU util을 바로 설명하지 않는 편이 더 잘 맞았습니다.
+
+### 8.10 이번까지 약해졌거나 과도했던 설명들
+
+아래 설명들은 이번 시점 기준으로는 반박되었거나, 적어도 그대로 쓰면 과도합니다.
+
+1. `active_tasks_size가 크니 GPU generation도 많을 것이다`
+2. `FullyAsyncAgentLoopWorker actor가 사실상 직렬 처리일 것이다`
+3. `prompt-group barrier 하나만으로 긴 GPU 0%가 설명된다`
+4. `screenshot 1초 sleep 하나가 전부다`
+5. `sticky session이 특정 GPU 하나에 영구적으로 박아 넣었다`
+6. `abort 그 자체가 긴 0%의 직접 원인이다`
+7. `장문 generation이 많으니 4개 rollout GPU가 항상 계속 바빠야 한다`
+
+이 목록은 앞으로의 행동을 제한하려는 규칙이라기보다, **현재까지의 관측으로는 그대로 다시 쓰기 어려워진 설명들**을 모아 둔 것입니다.

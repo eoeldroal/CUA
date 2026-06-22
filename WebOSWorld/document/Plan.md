@@ -1929,3 +1929,5 @@ prompt-group active slot 12개
 ```
 
 즉 screenshot sleep은 **amplifier**이고, 현재 더 직접적인 병목은 **trajectory-level 독립 generation 공급이 부족한 상태에서 장문 generation이 한 replica를 오래 붙잡는 구조**입니다.
+
+45. 2026-06-20 기준으로 fully async inflight cap 설정은 정리되었습니다. `actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu` legacy fallback은 제거했고, inflight source of truth는 `async_training.max_inflight_prompt_groups` 하나만 남겼습니다. 따라서 현재 cap 단위는 prompt-group 전역 상한으로만 해석합니다. `max_completed_prompt_groups`는 completed backlog cap으로 계속 별도 유지합니다. 과거 문서/로그에 나오는 `max_concurrent_samples_per_gpu` 설명은 역사적 상태로 읽어야 합니다.
