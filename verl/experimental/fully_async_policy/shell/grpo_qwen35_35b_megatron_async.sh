@@ -246,6 +246,7 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     trainer.total_epochs=10 \
     trainer.test_freq=${test_freq} \
     trainer.val_before_train=${val_before_train} \
+    async_training.max_inflight_prompt_groups=$((NNODES_ROLLOUT * NGPUS_PER_NODE * 16)) \
     async_training.staleness_threshold=${staleness_threshold} \
     async_training.trigger_parameter_sync_step=${trigger_parameter_sync_step} \
     async_training.require_batches=${require_batches} \

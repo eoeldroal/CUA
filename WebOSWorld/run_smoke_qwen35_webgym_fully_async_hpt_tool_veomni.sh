@@ -105,6 +105,7 @@ HPT_ROLLOUT_LOGPROB_ARGS=(
 )
 
 HPT_ASYNC_ARGS=(
+    async_training.max_inflight_prompt_groups=12
     async_training.staleness_threshold=0.5
     async_training.trigger_parameter_sync_step=2
     async_training.require_batches=1
@@ -184,7 +185,6 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.multi_turn.format=qwen3_coder \
     actor_rollout_ref.rollout.agent.default_agent_loop=web_tool_agent \
     actor_rollout_ref.rollout.agent.num_workers=4 \
-    actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=24 \
     actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=4096 \
     "reward.custom_reward_function.path=${VERL_ROOT}/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py" \
     reward.custom_reward_function.name=compute_score_webgym_rl \

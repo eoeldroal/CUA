@@ -182,6 +182,7 @@ ray job submit --no-wait --runtime-env="${RUNTIME_ENV}" \
     trainer.total_epochs=10 \
     trainer.test_freq=${test_freq} \
     async_training.require_batches=${require_batches} \
+    async_training.max_inflight_prompt_groups=$((n_nodes_rollout * n_gpus_rollout * 16)) \
     async_training.staleness_threshold="${staleness_threshold}" \
     async_training.trigger_parameter_sync_step="${trigger_parameter_sync_step}" \
     async_training.partial_rollout="${partial_rollout}"

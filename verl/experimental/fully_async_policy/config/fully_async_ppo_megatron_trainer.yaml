@@ -11,8 +11,9 @@ async_training:
   # Maximum samples staleness threshold
   staleness_threshold: 0.1
 
-  # Optional global cap on active prompt groups submitted by the rollouter.
-  # If null, the legacy rollout.agent.max_concurrent_samples_per_gpu-derived cap is used.
+  # Required global cap on active prompt groups submitted by the rollouter.
+  # Set this explicitly in launch configs/scripts; the legacy per-GPU fallback
+  # has been removed so prompt-group capacity is controlled by a single knob.
   max_inflight_prompt_groups: null
 
   # Optional cap on completed prompt groups waiting for the trainer.

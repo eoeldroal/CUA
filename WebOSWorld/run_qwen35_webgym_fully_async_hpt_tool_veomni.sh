@@ -226,7 +226,6 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.multi_turn.format=qwen3_coder \
     actor_rollout_ref.rollout.agent.default_agent_loop=web_tool_agent \
     actor_rollout_ref.rollout.agent.num_workers=4 \
-    actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu=16 \
     actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=4096 \
     "reward.custom_reward_function.path=${VERL_ROOT}/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py" \
     reward.custom_reward_function.name=compute_score_webgym_rl \

@@ -62,6 +62,7 @@ staleness_threshold=0.5
 trigger_parameter_sync_step=4
 partial_rollout=True
 use_trainer_do_validate=False
+max_inflight_prompt_groups=$((n_gpus_rollout * 16))
 
 exp_name="$(basename "${MODEL_ID,,}")-fully-async-policy-${ACTOR_STRATEGY}-minimal"
 
@@ -131,6 +132,7 @@ common_params=(
     trainer.total_epochs=2
     trainer.test_freq=${test_freq}
     # Fully async specific configurations
+    async_training.max_inflight_prompt_groups=${max_inflight_prompt_groups}
     async_training.staleness_threshold=${staleness_threshold}
     async_training.partial_rollout="${partial_rollout}"
     async_training.trigger_parameter_sync_step="${trigger_parameter_sync_step}"
@@ -218,4 +220,3 @@ else
 fi
 
 echo "Fully async policy E2E test completed successfully with ${ACTOR_STRATEGY} strategy"
-

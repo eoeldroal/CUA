@@ -166,7 +166,7 @@ def _generated_batch_with_infra_abort() -> DataProto:
 
 
 @pytest.mark.asyncio
-async def test_set_max_required_samples_preserves_legacy_caps_when_two_knobs_absent():
+async def test_set_max_required_samples_requires_explicit_inflight_cap():
     rollouter = object.__new__(_RollouterImpl)
     rollouter.config = OmegaConf.create(
         {
@@ -176,10 +176,7 @@ async def test_set_max_required_samples_preserves_legacy_caps_when_two_knobs_abs
             },
             "actor_rollout_ref": {
                 "actor": {"ppo_mini_batch_size": 4},
-                "rollout": {
-                    "n": 8,
-                    "agent": {"max_concurrent_samples_per_gpu": 16},
-                },
+                "rollout": {"n": 8},
             },
         }
     )
@@ -189,12 +186,8 @@ async def test_set_max_required_samples_preserves_legacy_caps_when_two_knobs_abs
     rollouter.async_rollout_manager = _FakeRolloutManager(server_count=4)
     rollouter.lock = asyncio.Lock()
 
-    await rollouter.set_max_required_samples()
-
-    assert rollouter.max_required_samples == 16
-    assert rollouter.max_completed_samples == 16
-    assert rollouter.max_queue_size == 16
-    assert rollouter.max_concurrent_samples == 8
+    with pytest.raises(ValueError, match="max_inflight_prompt_groups must be set explicitly"):
+        await rollouter.set_max_required_samples()
 
 
 @pytest.mark.asyncio
@@ -210,10 +203,7 @@ async def test_set_max_required_samples_allows_inflight_cap_to_exceed_completed_
             },
             "actor_rollout_ref": {
                 "actor": {"ppo_mini_batch_size": 4},
-                "rollout": {
-                    "n": 8,
-                    "agent": {"max_concurrent_samples_per_gpu": 16},
-                },
+                "rollout": {"n": 8},
             },
         }
     )

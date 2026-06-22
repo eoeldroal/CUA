@@ -43,29 +43,6 @@ from verl.utils.profiler import marked_timer
 from verl.utils.tracking import ValidationGenerationsLogger
 
 
-def resolve_max_concurrent_rollout_samples_per_gpu(config) -> int:
-    configured_trajectory_budget = config.actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu
-    if configured_trajectory_budget is None:
-        return 16
-
-    rollout_n = int(config.actor_rollout_ref.rollout.n)
-    trajectory_budget = int(configured_trajectory_budget)
-    if rollout_n <= 0:
-        raise ValueError(f"actor_rollout_ref.rollout.n must be positive; got {rollout_n}.")
-    if trajectory_budget <= 0:
-        raise ValueError(
-            "actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu must be positive; "
-            f"got {trajectory_budget}."
-        )
-    if trajectory_budget % rollout_n != 0:
-        raise ValueError(
-            "actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu is interpreted as maximum "
-            "concurrent trajectories per GPU in fully async mode and must be divisible by "
-            f"actor_rollout_ref.rollout.n={rollout_n}; got {trajectory_budget}."
-        )
-    return trajectory_budget // rollout_n
-
-
 def _unwrap_read_timeout_failure(exc: Exception) -> httpx.ReadTimeout | None:
     if isinstance(exc, httpx.ReadTimeout):
         return exc
@@ -344,18 +321,16 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
             configured_inflight_samples = self.config.async_training.get("max_inflight_prompt_groups", None)
             if configured_inflight_samples is None:
-                max_concurrent_samples_per_gpu = resolve_max_concurrent_rollout_samples_per_gpu(self.config)
-                self.max_concurrent_samples = (
-                    len(self.async_rollout_manager.server_handles) * max_concurrent_samples_per_gpu
+                raise ValueError(
+                    "async_training.max_inflight_prompt_groups must be set explicitly. "
+                    "Fully async rollout capacity is now configured only with the prompt-group inflight cap."
                 )
-                self.max_concurrent_samples = min(self.max_concurrent_samples, self.max_completed_samples)
-            else:
-                self.max_concurrent_samples = int(configured_inflight_samples)
-                if self.max_concurrent_samples <= 0:
-                    raise ValueError(
-                        "async_training.max_inflight_prompt_groups must be positive; "
-                        f"got {self.max_concurrent_samples}."
-                    )
+            self.max_concurrent_samples = int(configured_inflight_samples)
+            if self.max_concurrent_samples <= 0:
+                raise ValueError(
+                    "async_training.max_inflight_prompt_groups must be positive; "
+                    f"got {self.max_concurrent_samples}."
+                )
             self.max_queue_size = self.max_completed_samples
             rollout_n = int(self.config.actor_rollout_ref.rollout.n)
 

@@ -104,6 +104,7 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     rollout.total_rollout_steps="${total_rollout_steps}" \
     trainer.total_epochs="${total_epochs}" \
     trainer.test_freq="${test_freq}" \
+    async_training.max_inflight_prompt_groups=$((NNODES * n_gpus_rollout * 16)) \
     async_training.staleness_threshold="${staleness_threshold}" \
     async_training.trigger_parameter_sync_step="${trigger_parameter_sync_step}" \
     async_training.require_batches="${require_batches}" \

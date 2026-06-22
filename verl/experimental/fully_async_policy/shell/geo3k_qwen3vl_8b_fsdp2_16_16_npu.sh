@@ -138,6 +138,7 @@ require_batches=2
 partial_rollout=True
 
 ASYNC_CONFIG="
+    async_training.max_inflight_prompt_groups=$((n_nodes_rollout * n_gpus_rollout * 16)) \
     async_training.staleness_threshold=${staleness_threshold} \
     async_training.trigger_parameter_sync_step=${trigger_parameter_sync_step} \
     async_training.require_batches=${require_batches} \
