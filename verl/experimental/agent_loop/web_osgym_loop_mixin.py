@@ -49,12 +49,48 @@ class WebOsGymLoopMixin:
             "If you use DONE or FAIL, output that function call by itself.",
         ]
 
+    @staticmethod
+    def _computer_use_tool_parse_error_rules() -> list[str]:
+        return [
+            "Output only well-formed tool call blocks. Do not include extra chat text before, between, or after them.",
+            "Each tool call must use `<tool_call> ... </tool_call>`.",
+            "The function block must use `<function=computer_use> ... </function>`.",
+            "The `action` parameter is required.",
+            "Use lowercase action values such as `left_click`, `type`, `key`, `scroll`, `wait`, or `terminate`.",
+            "`coordinate` must be a JSON array of two integers, e.g. `[621, 680]`.",
+            "Use exactly one corrected `computer_use` call.",
+        ]
+
     def _build_tool_parse_error_feedback(
         self,
         parse_error: ToolParseError,
         *,
         active_tool_names: list[str] | None = None,
     ) -> str:
+        if active_tool_names == ["computer_use"]:
+            lines = [
+                f"Invalid tool call format: {parse_error.message}",
+                "",
+                "Retry with exactly one corrected function call.",
+                "Do not explain the format, do not restate these rules, and do not quote an example block.",
+                "",
+                "Example function call only:",
+                "<tool_call>",
+                "<function=computer_use>",
+                "<parameter=action>",
+                "left_click",
+                "</parameter>",
+                "<parameter=coordinate>",
+                "[621, 680]",
+                "</parameter>",
+                "</function>",
+                "</tool_call>",
+                "",
+                "Rules:",
+            ]
+            lines.extend(f"- {rule}" for rule in self._computer_use_tool_parse_error_rules())
+            return "\n".join(lines)
+
         if active_tool_names and active_tool_names != [self.legacy_bundled_tool_name]:
             lines = [
                 f"Invalid tool call format: {parse_error.message}",
@@ -165,6 +201,10 @@ class WebOsGymLoopMixin:
         actions = []
         if tool_calls is None:
             tool_calls = agent_data.tool_calls
+        instance_id = agent_data.extra_fields.get("web_osgym_instance_id")
+        primary_tool = self._get_active_tool(agent_data)
+        instance_dict = getattr(primary_tool, "_instance_dict", {})
+        state_for_conversion = dict(instance_dict.get(instance_id, {})) if instance_id is not None else {}
 
         for tool_call in tool_calls:
             if tool_call.name not in active_tools:
@@ -188,6 +228,22 @@ class WebOsGymLoopMixin:
                         text=f"Invalid arguments for '{tool_call.name}': expected a non-empty actions list"
                     )
                 actions.extend(raw_actions)
+            elif tool_call.name == "computer_use":
+                convert_computer_use = getattr(
+                    active_tools[tool_call.name], "computer_use_parameters_to_raw_actions", None
+                )
+                if not callable(convert_computer_use):
+                    return None, ToolResponse(
+                        text=f"Tool '{tool_call.name}' cannot convert computer_use arguments to Web/OSGym actions"
+                    )
+                try:
+                    raw_actions = convert_computer_use(tool_args, state=state_for_conversion)
+                except (TypeError, ValueError) as exc:
+                    return None, ToolResponse(text=f"Invalid arguments for '{tool_call.name}': {exc}")
+                actions.extend(raw_actions)
+                if any(isinstance(action, Mapping) and action.get("coordinate") is not None for action in raw_actions):
+                    state_for_conversion["cursor_x"] = 0
+                    state_for_conversion["cursor_y"] = 0
             else:
                 # The model sees Computer 13 as action-named tools, while the
                 # Web/OSGym server still receives one ordered actions list.

@@ -9,9 +9,10 @@ import pytest
 
 from verl.experimental.agent_loop.skd_agent_loop import SkdAgentLoop
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
-from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParseError
+from verl.experimental.agent_loop.tool_parser import FunctionCall, ToolParseError, ToolParser
 from verl.experimental.agent_loop.web_tool_agent_loop import WebOsGymToolAgentLoop, _WebOsGymGenerationInput
-from verl.tools.schemas import ToolResponse
+from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
+from verl.tools.web_osgym_tool import WebOsGymTool
 from verl.workers.rollout.replica import TokenOutput
 
 
@@ -185,6 +186,26 @@ class _FakeServerManager:
         )
 
 
+class _SequenceServerManager:
+    def __init__(self, outputs):
+        self.outputs = list(outputs)
+        self.calls = []
+
+    async def generate(self, *, request_id, prompt_ids, sampling_params, image_data, video_data):
+        self.calls.append(
+            {
+                "request_id": request_id,
+                "prompt_ids": list(prompt_ids),
+                "sampling_params": dict(sampling_params),
+                "image_data": image_data,
+                "video_data": video_data,
+            }
+        )
+        if not self.outputs:
+            raise AssertionError("fake model server received more generate calls than expected")
+        return self.outputs.pop(0)
+
+
 class _FakeToolParser:
     last_parse_error = None
 
@@ -343,6 +364,178 @@ async def test_web_tool_run_stops_before_next_generation_when_tool_attempt_cap_i
     assert output.extra_fields["web_osgym_trajectory_counts"]["valid_tool_call_count"] == 1
     assert output.extra_fields["web_osgym_trajectory_counts"]["first_valid_tool_call_index"] == 1
     assert output.extra_fields["web_osgym_steps"][-1]["phase"] == "tool_observation"
+
+
+@pytest.mark.asyncio
+async def test_web_tool_run_executes_computer_use_xml_with_real_parser_and_tool_translation():
+    def _computer_use_tool_schema():
+        return OpenAIFunctionToolSchema.model_validate(
+            {
+                "type": "function",
+                "function": {
+                    "name": "computer_use",
+                    "description": "A100-style computer-use action interface.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": [
+                                    "key",
+                                    "type",
+                                    "mouse_move",
+                                    "left_click",
+                                    "left_click_drag",
+                                    "right_click",
+                                    "middle_click",
+                                    "double_click",
+                                    "triple_click",
+                                    "scroll",
+                                    "hscroll",
+                                    "wait",
+                                    "terminate",
+                                    "answer",
+                                ],
+                            },
+                            "keys": {"type": "array", "items": {"type": "string"}},
+                            "text": {"type": "string"},
+                            "coordinate": {
+                                "type": "array",
+                                "items": {"type": "integer", "minimum": 0, "maximum": 999},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                            "pixels": {"type": "number"},
+                            "time": {"type": "number"},
+                            "status": {"type": "string", "enum": ["success", "failure"]},
+                        },
+                        "required": ["action"],
+                    },
+                },
+            }
+        )
+
+    class _ComputerUseTokenizer:
+        def __init__(self):
+            self.responses = {
+                (501,): (
+                    "Action:\n"
+                    "<tool_call>\n"
+                    "<function=computer_use>\n"
+                    "<parameter=action>\n"
+                    "left_click\n"
+                    "</parameter>\n"
+                    "<parameter=coordinate>\n"
+                    "[531, 582]\n"
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+                (502,): (
+                    "Action:\n"
+                    "<tool_call>\n"
+                    "<function=computer_use>\n"
+                    "<parameter=action>\n"
+                    "terminate\n"
+                    "</parameter>\n"
+                    "<parameter=status>\n"
+                    "success\n"
+                    "</parameter>\n"
+                    "</function>\n"
+                    "</tool_call>"
+                ),
+            }
+
+        def decode(self, ids, skip_special_tokens=False):
+            del skip_special_tokens
+            return self.responses.get(tuple(ids), "")
+
+    class _ComputerUseClient:
+        def __init__(self):
+            self.start_calls = []
+            self.action_calls = []
+            self.reward_calls = []
+
+        async def start(self, **kwargs):
+            self.start_calls.append(kwargs)
+            return SimpleNamespace(status="ok", text="initial", image=Image.new("RGB", (1000, 1000), "blue"))
+
+        async def action(self, **kwargs):
+            self.action_calls.append(kwargs)
+            actions = kwargs["actions"]
+            terminal = len(actions) == 1 and actions[0].action_type == "DONE"
+            image = None if terminal else Image.new("RGB", (1000, 1000), "green")
+            return SimpleNamespace(status="ok", text="done" if terminal else "after click", image=image)
+
+        async def reward(self, **kwargs):
+            self.reward_calls.append(kwargs)
+            return 1.0
+
+    tool = WebOsGymTool(config={"base_url": "http://env"}, tool_schema=_computer_use_tool_schema())
+    client = _ComputerUseClient()
+    tool.client = client
+
+    tokenizer = _ComputerUseTokenizer()
+    loop = _make_loop()
+    loop.processor = None
+    loop.tools = {"computer_use": tool}
+    loop.tool_schemas = [tool.tool_schema.model_dump(exclude_unset=True, exclude_none=True)]
+    loop.tool_parser = ToolParser.get_tool_parser("qwen3_coder", tokenizer)
+    loop.tool_parser_name = "qwen3_coder"
+    loop.tokenizer = tokenizer
+    loop.server_manager = _SequenceServerManager(
+        [
+            TokenOutput(
+                token_ids=[501],
+                log_probs=[-0.1],
+                extra_fields={"global_steps": 0, "min_global_steps": 0, "max_global_steps": 0},
+            ),
+            TokenOutput(
+                token_ids=[502],
+                log_probs=[-0.2],
+                extra_fields={"global_steps": 0, "min_global_steps": 0, "max_global_steps": 0},
+            ),
+        ]
+    )
+    loop.rollout_config = SimpleNamespace(
+        name="vllm",
+        skip_tokenizer_init=False,
+        custom={},
+        multi_turn=SimpleNamespace(
+            web_osgym_window_enable=False,
+            web_osgym_window_history_n=5,
+            web_osgym_window_max_images_per_sample=6,
+        ),
+    )
+    loop.max_parallel_calls = 1
+    loop.response_length = 512
+    loop.max_assistant_turns = 4
+    loop.max_user_turns = 4
+    loop._write_web_osgym_summary = lambda *args, **kwargs: None
+
+    output = await loop.run(
+        {"temperature": 0.3},
+        raw_prompt=[{"role": "user", "content": "click the target"}],
+        tools_kwargs={"web_osgym": {"create_kwargs": {"task_id": "12345"}}},
+        uid="uid-computer-use",
+        _trajectory_global_step=12,
+    )
+
+    assert len(loop.server_manager.calls) == 2
+    assert [call["tools"][0]["function"]["name"] for _, call in loop.apply_chat_template_calls[:1]] == [
+        "computer_use"
+    ]
+    first_action = client.action_calls[0]["actions"][0]
+    assert first_action.action_type == "CLICK"
+    assert first_action.x == 531
+    assert first_action.y == 582
+    assert client.action_calls[1]["actions"][0].action_type == "DONE"
+    assert output.extra_fields["web_osgym_termination_reason"] == "model_done"
+    assert output.extra_fields["web_osgym_assistant_turns"][0]["response_text"].startswith("Action:\n")
+    assert "<function=computer_use>" in output.extra_fields["web_osgym_assistant_turns"][0]["response_text"]
+    assert output.extra_fields["web_osgym_assistant_turns"][0]["actions"][0]["action_type"] == "CLICK"
+    assert output.extra_fields["web_osgym_steps"][1]["actions"][0]["action_type"] == "CLICK"
+    assert client.reward_calls == [{"request_id": client.start_calls[0]["request_id"], "task_id": "12345"}]
 
 
 def test_web_tool_agent_keeps_tool_agent_layering():

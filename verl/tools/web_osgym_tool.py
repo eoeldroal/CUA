@@ -253,6 +253,33 @@ def _coerce_optional_int(value: Any) -> int | None:
 
 
 class WebOsGymTool(BaseTool):
+    COMPUTER_USE_TOOL_NAME = "computer_use"
+    COMPUTER_USE_ACTIONS = {
+        "key",
+        "type",
+        "mouse_move",
+        "left_click",
+        "left_click_drag",
+        "right_click",
+        "middle_click",
+        "double_click",
+        "triple_click",
+        "scroll",
+        "hscroll",
+        "wait",
+        "terminate",
+        "answer",
+    }
+    COMPUTER_USE_MODIFIED_ACTIONS = {
+        "left_click",
+        "left_click_drag",
+        "right_click",
+        "middle_click",
+        "double_click",
+        "triple_click",
+        "scroll",
+        "hscroll",
+    }
     COMPUTER_13_ACTIONS = {
         "MOVE_TO",
         "CLICK",
@@ -392,6 +419,9 @@ class WebOsGymTool(BaseTool):
     def _is_action_named_tool(self) -> bool:
         return self.name in self.COMPUTER_13_ACTIONS
 
+    def _is_computer_use_tool(self) -> bool:
+        return self.name == self.COMPUTER_USE_TOOL_NAME
+
     def _validate_action_tool_parameters(self, parameters: Mapping[str, Any]) -> None:
         schema_parameters = self.tool_schema.function.parameters
         allowed_parameters = set(schema_parameters.properties)
@@ -412,6 +442,29 @@ class WebOsGymTool(BaseTool):
                 raise ValueError(
                     f"{self.name}.{parameter_name} must be one of {enum_values}, got {value!r}"
                 )
+
+    def _validate_computer_use_parameters(self, parameters: Mapping[str, Any]) -> None:
+        schema_parameters = self.tool_schema.function.parameters
+        allowed_parameters = set(schema_parameters.properties)
+        extra_parameters = sorted(set(parameters) - allowed_parameters)
+        if extra_parameters:
+            raise ValueError(f"{self.name} does not accept parameter(s): {', '.join(extra_parameters)}")
+
+        if "action" not in parameters:
+            raise ValueError("computer_use requires parameter: action")
+
+        action = parameters.get("action")
+        action_schema = schema_parameters.properties.get("action")
+        enum_values = getattr(action_schema, "enum", None) if action_schema is not None else None
+        allowed_actions = set(enum_values or self.COMPUTER_USE_ACTIONS)
+        if action not in allowed_actions:
+            raise ValueError(f"computer_use.action must be one of {sorted(allowed_actions)}, got {action!r}")
+
+        status = parameters.get("status")
+        status_schema = schema_parameters.properties.get("status")
+        status_enum = getattr(status_schema, "enum", None) if status_schema is not None else None
+        if status is not None and status_enum is not None and status not in status_enum:
+            raise ValueError(f"computer_use.status must be one of {status_enum}, got {status!r}")
 
     def _get_action_count_bounds(self) -> tuple[int | None, int | None]:
         if self._is_action_named_tool():
@@ -490,6 +543,142 @@ class WebOsGymTool(BaseTool):
                 expanded_actions.append(action)
         normalized["actions"] = expanded_actions
         return normalized
+
+    @staticmethod
+    def _computer_use_coordinate(
+        parameters: Mapping[str, Any], action_name: str, *, required: bool = True, default_origin: bool = False
+    ) -> list[int] | None:
+        pair = _extract_coordinate_pair_like(parameters.get("coordinate"))
+        if pair is None:
+            if default_origin:
+                return [0, 0]
+            if not required:
+                return None
+            raise ValueError(f"computer_use action {action_name!r} requires coordinate as [x, y]")
+        return [pair[0], pair[1]]
+
+    @staticmethod
+    def _computer_use_pixels(parameters: Mapping[str, Any], action_name: str) -> int:
+        pixels = parameters.get("pixels")
+        if pixels is None or isinstance(pixels, bool):
+            raise ValueError(f"computer_use action {action_name!r} requires numeric pixels")
+        try:
+            return int(pixels)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"computer_use action {action_name!r} requires numeric pixels") from exc
+
+    @staticmethod
+    def _computer_use_keys(parameters: Mapping[str, Any]) -> list[Any]:
+        keys = parameters.get("keys")
+        if not isinstance(keys, list) or not keys:
+            raise ValueError("computer_use action 'key' requires a non-empty keys array")
+        return keys
+
+    @staticmethod
+    def _computer_use_modifier_keys(text: Any) -> list[Any]:
+        if not isinstance(text, str) or not text.strip():
+            return []
+        keys = []
+        for part in text.split("+"):
+            key = part.strip()
+            if key:
+                keys.append(_normalize_playwright_key_alias(key))
+        return keys
+
+    def _wrap_computer_use_modifiers(
+        self, raw_actions: list[dict[str, Any]], parameters: Mapping[str, Any]
+    ) -> list[dict[str, Any]]:
+        action_name = parameters.get("action")
+        if action_name not in self.COMPUTER_USE_MODIFIED_ACTIONS:
+            return raw_actions
+        modifier_keys = self._computer_use_modifier_keys(parameters.get("text"))
+        if not modifier_keys:
+            return raw_actions
+        key_downs = [{"action_type": "KEY_DOWN", "key": key} for key in modifier_keys]
+        key_ups = [{"action_type": "KEY_UP", "key": key} for key in reversed(modifier_keys)]
+        return key_downs + raw_actions + key_ups
+
+    @staticmethod
+    def _computer_use_has_known_cursor(state: Mapping[str, Any] | None) -> bool:
+        return bool(
+            isinstance(state, Mapping)
+            and state.get("cursor_x") is not None
+            and state.get("cursor_y") is not None
+        )
+
+    def computer_use_parameters_to_raw_actions(
+        self, parameters: Mapping[str, Any], *, state: Mapping[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        if not isinstance(parameters, Mapping):
+            raise ValueError(f"computer_use arguments must be an object, got {type(parameters).__name__}")
+        self._validate_computer_use_parameters(parameters)
+        action_name = parameters["action"]
+        has_known_cursor = self._computer_use_has_known_cursor(state)
+
+        if action_name == "mouse_move":
+            raw_actions = [
+                {
+                    "action_type": "MOVE_TO",
+                    "coordinate": self._computer_use_coordinate(parameters, action_name, default_origin=True),
+                }
+            ]
+        elif action_name == "left_click":
+            raw_action = {"action_type": "CLICK", "button": "left"}
+            coordinate = self._computer_use_coordinate(parameters, action_name, required=False)
+            if coordinate is not None:
+                raw_action["coordinate"] = coordinate
+            elif not has_known_cursor:
+                raw_action["coordinate"] = [0, 0]
+            raw_actions = [raw_action]
+        elif action_name == "right_click":
+            raw_action = {"action_type": "RIGHT_CLICK"}
+            coordinate = self._computer_use_coordinate(parameters, action_name, required=False)
+            if coordinate is not None:
+                raw_action["coordinate"] = coordinate
+            elif not has_known_cursor:
+                raw_action["coordinate"] = [0, 0]
+            raw_actions = [raw_action]
+        elif action_name == "middle_click":
+            raw_action = {"action_type": "CLICK", "button": "middle"}
+            coordinate = self._computer_use_coordinate(parameters, action_name, required=False)
+            if coordinate is not None:
+                raw_action["coordinate"] = coordinate
+            elif not has_known_cursor:
+                raw_action["coordinate"] = [0, 0]
+            raw_actions = [raw_action]
+        elif action_name in {"double_click", "triple_click"}:
+            raw_action = {"action_type": "DOUBLE_CLICK"}
+            coordinate = self._computer_use_coordinate(parameters, action_name, required=False)
+            if coordinate is not None:
+                raw_action["coordinate"] = coordinate
+            elif not has_known_cursor:
+                raw_action["coordinate"] = [0, 0]
+            raw_actions = [raw_action]
+        elif action_name == "left_click_drag":
+            raw_actions = [
+                {
+                    "action_type": "DRAG_TO",
+                    "coordinate": self._computer_use_coordinate(parameters, action_name, default_origin=True),
+                }
+            ]
+        elif action_name == "type":
+            raw_actions = [{"action_type": "TYPING", "text": parameters.get("text")}]
+        elif action_name == "key":
+            keys = self._computer_use_keys(parameters)
+            if len(keys) == 1 and not _is_combo_key_string(keys[0]):
+                raw_actions = [{"action_type": "PRESS", "key": keys[0]}]
+            else:
+                raw_actions = [{"action_type": "HOTKEY", "keys": keys}]
+        elif action_name in {"scroll", "hscroll"}:
+            raw_actions = [{"action_type": "SCROLL", "dy": self._computer_use_pixels(parameters, action_name)}]
+        elif action_name == "wait":
+            raw_actions = [{"action_type": "WAIT"}]
+        elif action_name in {"terminate", "answer"}:
+            raw_actions = [{"action_type": "DONE"}]
+        else:
+            raise ValueError(f"Unsupported computer_use action: {action_name}")
+
+        return self._wrap_computer_use_modifiers(raw_actions, parameters)
 
     def _normalize_actions(
         self, actions: list[WebOsGymAction], state: dict[str, Any]
@@ -613,7 +802,9 @@ class WebOsGymTool(BaseTool):
         if not isinstance(parameters, Mapping):
             raise ValueError(f"Web/OSGym tool arguments must be an object, got {type(parameters).__name__}")
 
-        if self._is_action_named_tool():
+        if self._is_computer_use_tool():
+            raw_actions = self.computer_use_parameters_to_raw_actions(parameters, state=state)
+        elif self._is_action_named_tool():
             self._validate_action_tool_parameters(parameters)
             raw_actions = [{"action_type": self.name, **parameters}]
         else:
