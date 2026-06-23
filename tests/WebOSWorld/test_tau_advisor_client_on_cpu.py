@@ -63,7 +63,10 @@ def test_anthropic_advisor_client_sends_full_trajectory_and_returns_free_form_ad
                 "tool_calls": [
                     {
                         "type": "function",
-                        "function": {"name": "CLICK", "arguments": {"coordinate": [70, 139]}},
+                        "function": {
+                            "name": "computer_use",
+                            "arguments": {"action": "left_click", "coordinate": [70, 139]},
+                        },
                     }
                 ],
             },
@@ -80,7 +83,10 @@ def test_anthropic_advisor_client_sends_full_trajectory_and_returns_free_form_ad
             "tool_calls": [
                 {
                     "type": "function",
-                    "function": {"name": "CLICK", "arguments": {"coordinate": [500, 500]}},
+                    "function": {
+                        "name": "computer_use",
+                        "arguments": {"action": "left_click", "coordinate": [500, 500]},
+                    },
                 }
             ],
         },
@@ -97,7 +103,8 @@ def test_anthropic_advisor_client_sends_full_trajectory_and_returns_free_form_ad
     content = calls[0]["messages"][0]["content"]
     transcript = content[0]["text"]
     assert "I clicked the first header cell." in transcript
-    assert '"name": "CLICK"' in transcript
+    assert '"name": "computer_use"' in transcript
+    assert '"action": "left_click"' in transcript
     assert "Header cell is selected." in transcript
     assert "I will click the middle." in transcript
     assert content[1] == {"type": "text", "text": "Observation screenshot for turn 0:"}

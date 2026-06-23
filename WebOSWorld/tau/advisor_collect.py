@@ -23,10 +23,9 @@ from WebOSWorld.tau.runtime import (
     append_observation_to_api_history,
     append_teacher_guidance_to_system_prompt,
     api_observation_content,
+    computer_use_tool_calls_to_server_actions,
     image_size,
-    scale_actions_to_screen,
     tau_tool_observation_message,
-    tool_calls_to_webgym_actions,
 )
 from WebOSWorld.tau.tau_collect import (
     WebGymTauTrajectory,
@@ -97,9 +96,9 @@ def build_qwen_advice_messages(
                 f"{json.dumps(draft_summary, ensure_ascii=False)}\n\n"
                 "Private correction notes:\n"
                 f"{advisor_advice.strip()}\n\n"
-                "Use these notes silently to produce your own reasoning_content and exactly one valid tool call. "
+                "Use these notes silently to produce your own reasoning_content and exactly one valid computer_use call. "
                 "Do not mention these notes, external feedback, or the retry context in your response. "
-                "Do not copy the notes verbatim. Call DONE only if the task is visibly complete."
+                "Do not copy the notes verbatim. Use action=terminate only if the task is visibly complete."
             ),
         }
     ]
@@ -246,16 +245,14 @@ class AdvisorDistilledTauCollector:
                 break
 
             api_tool_call_ids = append_assistant_to_api_history(api_messages, assistant, turn_index)
-            actions = tool_calls_to_webgym_actions(tool_calls)
-            action_payloads = [action.model_dump(exclude_none=True) for action in actions]
-            trajectory_actions.append(action_payloads)
-            server_actions, cursor_x, cursor_y = scale_actions_to_screen(
-                actions,
+            server_actions, action_payloads, cursor_x, cursor_y = computer_use_tool_calls_to_server_actions(
+                tool_calls,
                 screen_width=screen_width,
                 screen_height=screen_height,
                 cursor_x=cursor_x,
                 cursor_y=cursor_y,
             )
+            trajectory_actions.append(action_payloads)
 
             action_response = await self.webgym_client.action(
                 request_id=request_id,
@@ -263,7 +260,7 @@ class AdvisorDistilledTauCollector:
                 include_a11y=self.include_a11y,
                 actions=server_actions,
             )
-            action_types = {action.action_type for action in actions}
+            action_types = {action["action_type"] for action in action_payloads}
             if action_types & {"DONE", "FAIL"}:
                 terminated = True
                 termination_reason = "model_done" if "DONE" in action_types else "model_fail"

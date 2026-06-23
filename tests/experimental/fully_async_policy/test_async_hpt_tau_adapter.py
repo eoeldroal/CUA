@@ -324,7 +324,10 @@ def _qwen_reasoning_tool_tau_messages():
             "tool_calls": [
                 {
                     "type": "function",
-                    "function": {"name": "CLICK", "arguments": {"coordinate": [59, 128]}},
+                    "function": {
+                        "name": "computer_use",
+                        "arguments": {"action": "left_click", "coordinate": [59, 128]},
+                    },
                 }
             ],
         },
@@ -342,7 +345,7 @@ def _qwen_reasoning_tool_tau_messages():
             "tool_calls": [
                 {
                     "type": "function",
-                    "function": {"name": "DONE", "arguments": {}},
+                    "function": {"name": "computer_use", "arguments": {"action": "terminate", "status": "success"}},
                 }
             ],
         },
@@ -558,9 +561,10 @@ def test_tau_adapter_materializes_qwen_reasoning_tool_calls_without_prefix_disto
         [token_id for token_id, keep in zip(output.response_ids, output.response_mask, strict=True) if not keep]
     )
     assert "I need to select cell A1" in supervised_text
-    assert "<function=CLICK>" in supervised_text
+    assert "<function=computer_use>" in supervised_text
+    assert '"action": "left_click"' in supervised_text
     assert "The task is complete" in supervised_text
-    assert "<function=DONE>" in supervised_text
+    assert '"action": "terminate"' in supervised_text
     assert "A1 is selected after the click." in context_text
 
 

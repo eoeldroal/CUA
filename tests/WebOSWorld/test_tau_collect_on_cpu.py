@@ -1,15 +1,14 @@
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
-from verl.experimental.agent_loop.web_osgym_protocol import WebOsGymAction
 from WebOSWorld.tau.tau_collect import (
     WebGymTauCollector,
     image_to_data_url,
-    scale_actions_to_screen,
     tau_tool_observation_message,
-    tool_calls_to_webgym_actions,
 )
+from WebOSWorld.tau.runtime import computer_use_tool_calls_to_server_actions
 
 
 def _image(color: str) -> Image.Image:
@@ -29,46 +28,93 @@ def test_image_to_data_url_and_tau_tool_observation_use_hpt_message_shape():
     }
 
 
-def test_tool_calls_to_webgym_actions_maps_action_named_functions_to_action_payloads():
-    actions = tool_calls_to_webgym_actions(
-        [
-            {
-                "type": "function",
-                "function": {
-                    "name": "CLICK",
-                    "arguments": {"coordinate": [531, 582]},
+def _computer_use_schema():
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "computer_use",
+                "description": "A100-style computer-use action interface.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "key",
+                                "type",
+                                "mouse_move",
+                                "left_click",
+                                "left_click_drag",
+                                "right_click",
+                                "middle_click",
+                                "double_click",
+                                "triple_click",
+                                "scroll",
+                                "hscroll",
+                                "wait",
+                                "terminate",
+                                "answer",
+                            ],
+                        },
+                        "keys": {"type": "array"},
+                        "text": {"type": "string"},
+                        "coordinate": {"type": "array"},
+                        "pixels": {"type": "number"},
+                        "time": {"type": "number"},
+                        "status": {"type": "string", "enum": ["success", "failure"]},
+                    },
+                    "required": ["action"],
                 },
             },
-            {
-                "type": "function",
-                "function": {
-                    "name": "DONE",
-                    "arguments": {},
-                },
-            },
-        ]
-    )
-
-    assert [action.model_dump(exclude_none=True) for action in actions] == [
-        {"action_type": "CLICK", "coordinate": [531, 582]},
-        {"action_type": "DONE"},
+        }
     ]
 
 
-def test_scale_actions_to_screen_normalizes_playwright_key_aliases():
-    scaled, _, _ = scale_actions_to_screen(
+def test_computer_use_tool_calls_to_server_actions_maps_active_harness_calls():
+    server_actions, raw_payloads, _, _ = computer_use_tool_calls_to_server_actions(
         [
-            WebOsGymAction(action_type="PRESS", key="Return"),
-            WebOsGymAction(action_type="HOTKEY", keys=["ctrl", "c"]),
+            {
+                "type": "function",
+                "function": {
+                    "name": "computer_use",
+                    "arguments": {"action": "left_click", "coordinate": [531, 582]},
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "computer_use",
+                    "arguments": {"action": "key", "keys": ["ctrl", "c"]},
+                },
+            },
         ],
-        screen_width=10,
-        screen_height=10,
+        screen_width=1000,
+        screen_height=1000,
     )
 
-    assert [action.model_dump(exclude_none=True) for action in scaled] == [
-        {"action_type": "PRESS", "key": "Enter"},
+    assert raw_payloads == [
+        {"action_type": "CLICK", "coordinate": [531, 582], "button": "left"},
+        {"action_type": "HOTKEY", "keys": ["ctrl", "c"]},
+    ]
+    assert [action.model_dump(exclude_none=True) for action in server_actions] == [
+        {"action_type": "CLICK", "x": 531, "y": 582, "button": "left", "num_clicks": 1},
         {"action_type": "HOTKEY", "keys": ["Control", "C"]},
     ]
+
+
+def test_tau_collection_rejects_legacy_action_named_tool_calls():
+    with pytest.raises(ValueError, match="only accepts computer_use"):
+        computer_use_tool_calls_to_server_actions(
+            [
+                {
+                    "type": "function",
+                    "function": {"name": "CLICK", "arguments": {"coordinate": [531, 582]}},
+                }
+            ],
+            screen_width=1000,
+            screen_height=1000,
+        )
 
 
 class _FakeQwenClient:
@@ -83,8 +129,8 @@ class _FakeQwenClient:
                     {
                         "type": "function",
                         "function": {
-                            "name": "CLICK",
-                            "arguments": {"coordinate": [510, 120]},
+                            "name": "computer_use",
+                            "arguments": {"action": "left_click", "coordinate": [510, 120]},
                         },
                     }
                 ],
@@ -97,8 +143,8 @@ class _FakeQwenClient:
                     {
                         "type": "function",
                         "function": {
-                            "name": "DONE",
-                            "arguments": {},
+                            "name": "computer_use",
+                            "arguments": {"action": "terminate", "status": "success"},
                         },
                     }
                 ],
@@ -154,24 +200,7 @@ def test_collector_builds_tau_messages_from_realistic_start_action_reward_flow()
         qwen_client=qwen_client,
         webgym_client=webgym_client,
         system_prompt="Use tools.",
-        tool_schemas=[
-            {
-                "type": "function",
-                "function": {
-                    "name": "CLICK",
-                    "description": "Click.",
-                    "parameters": {"type": "object", "properties": {}, "required": []},
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "DONE",
-                    "description": "Done.",
-                    "parameters": {"type": "object", "properties": {}, "required": []},
-                },
-            },
-        ],
+        tool_schemas=_computer_use_schema(),
         max_turns=2,
     )
 
@@ -185,7 +214,7 @@ def test_collector_builds_tau_messages_from_realistic_start_action_reward_flow()
     assert result.reward == 1.0
     assert result.terminated is True
     assert result.actions == [
-        [{"action_type": "CLICK", "coordinate": [510, 120]}],
+        [{"action_type": "CLICK", "coordinate": [510, 120], "button": "left"}],
         [{"action_type": "DONE"}],
     ]
     assert webgym_client.actions == [
@@ -201,9 +230,11 @@ def test_collector_builds_tau_messages_from_realistic_start_action_reward_flow()
         "assistant",
     ]
     assert result.tau_messages[3]["reasoning_content"].startswith("The second paragraph")
-    assert result.tau_messages[3]["tool_calls"][0]["function"]["name"] == "CLICK"
+    assert result.tau_messages[3]["tool_calls"][0]["function"]["name"] == "computer_use"
+    assert result.tau_messages[3]["tool_calls"][0]["function"]["arguments"]["action"] == "left_click"
     assert result.tau_messages[4]["content"][0]["type"] == "image"
-    assert result.tau_messages[-1]["tool_calls"][0]["function"]["name"] == "DONE"
+    assert result.tau_messages[-1]["tool_calls"][0]["function"]["name"] == "computer_use"
+    assert result.tau_messages[-1]["tool_calls"][0]["function"]["arguments"]["action"] == "terminate"
     assert qwen_client.requests[0]["messages"][1]["content"][1]["type"] == "image_url"
     assert qwen_client.requests[1]["messages"][-1]["content"][1]["type"] == "image_url"
     assert "reasoning_content" not in qwen_client.requests[1]["messages"][2]
@@ -217,24 +248,7 @@ def test_teacher_guidance_extends_api_system_prompt_without_polluting_tau_messag
         webgym_client=webgym_client,
         system_prompt="Use tools.",
         teacher_guidance="Teacher-only spreadsheet precision guidance.",
-        tool_schemas=[
-            {
-                "type": "function",
-                "function": {
-                    "name": "CLICK",
-                    "description": "Click.",
-                    "parameters": {"type": "object", "properties": {}, "required": []},
-                },
-            },
-            {
-                "type": "function",
-                "function": {
-                    "name": "DONE",
-                    "description": "Done.",
-                    "parameters": {"type": "object", "properties": {}, "required": []},
-                },
-            },
-        ],
+        tool_schemas=_computer_use_schema(),
         max_turns=2,
     )
 

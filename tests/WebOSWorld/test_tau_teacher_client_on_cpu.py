@@ -118,14 +118,17 @@ def test_tau_client_sends_sglang_thinking_extra_body_without_dashscope_fields(mo
 def test_normalize_openai_tool_call_parses_json_arguments_to_dict():
     tool_call = SimpleNamespace(
         type="function",
-        function=SimpleNamespace(name="CLICK", arguments='{"coordinate": [531, 582]}'),
+        function=SimpleNamespace(
+            name="computer_use",
+            arguments='{"action": "left_click", "coordinate": [531, 582]}',
+        ),
     )
 
     assert normalize_openai_tool_call(tool_call) == {
         "type": "function",
         "function": {
-            "name": "CLICK",
-            "arguments": {"coordinate": [531, 582]},
+            "name": "computer_use",
+            "arguments": {"action": "left_click", "coordinate": [531, 582]},
         },
     }
 
@@ -133,7 +136,7 @@ def test_normalize_openai_tool_call_parses_json_arguments_to_dict():
 def test_normalize_openai_tool_call_rejects_malformed_arguments():
     tool_call = {
         "type": "function",
-        "function": {"name": "CLICK", "arguments": '{"coordinate": [531, 582]'},
+        "function": {"name": "computer_use", "arguments": '{"action": "left_click", "coordinate": [531, 582]'},
     }
 
     with pytest.raises(ValueError, match="Invalid JSON tool-call arguments"):
@@ -148,7 +151,10 @@ def test_assistant_message_from_openai_message_preserves_reasoning_and_tool_call
         tool_calls=[
             SimpleNamespace(
                 type="function",
-                function=SimpleNamespace(name="CLICK", arguments='{"coordinate": [100, 200]}'),
+                function=SimpleNamespace(
+                    name="computer_use",
+                    arguments='{"action": "left_click", "coordinate": [100, 200]}',
+                ),
             )
         ],
     )
@@ -161,8 +167,8 @@ def test_assistant_message_from_openai_message_preserves_reasoning_and_tool_call
             {
                 "type": "function",
                 "function": {
-                    "name": "CLICK",
-                    "arguments": {"coordinate": [100, 200]},
+                    "name": "computer_use",
+                    "arguments": {"action": "left_click", "coordinate": [100, 200]},
                 },
             }
         ],

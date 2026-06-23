@@ -20,11 +20,10 @@ from WebOSWorld.tau.runtime import (
     append_observation_to_api_history,
     append_teacher_guidance_to_system_prompt,
     api_observation_content,
+    computer_use_tool_calls_to_server_actions,
     image_size,
     image_to_data_url,
-    scale_actions_to_screen,
     tau_tool_observation_message,
-    tool_calls_to_webgym_actions,
 )
 from WebOSWorld.tau.teacher_client import (
     TauTeacherClient,
@@ -44,7 +43,7 @@ While working:
 - Preserve the requested value type and display form. Numeric outputs should remain numeric unless text is explicitly requested; text or unit outputs should match the requested spelling, spacing, and rounding.
 - Complete every requested output range, including secondary summary or derived-result ranges, before considering the task done.
 - After each uncertain action, inspect the screenshot for actual state change. If the same action has no effect twice, choose a different route.
-- Call DONE only after the final screenshot visibly satisfies the full checklist, not merely after partial progress."""
+- Use computer_use(action=terminate, status=success) only after the final screenshot visibly satisfies the full checklist, not merely after partial progress."""
 
 
 SPREADSHEET_RETRY_PRECISION_V2_GUIDANCE = """You are completing spreadsheet tasks where the final state may be checked exactly.
@@ -60,7 +59,7 @@ While working:
 - For exact display requirements such as fixed decimals, units, spacing, or suffixes, numeric correctness is not enough. Use formatting or TEXT-style formulas so the visible cell text matches exactly.
 - For color and fill tasks, verify both positives and negatives: every target cell has the requested style, and no non-target adjacent cell was changed.
 - If a click, menu, dialog, name-box, or selection route fails twice or produces no visible state change, stop that route and switch strategy. Do not repeat the same coordinate or same UI action loop.
-- If the task appears complete, call the DONE tool immediately. Never write DONE as plain text, and never use Enter or Return as a substitute for DONE.
+- If the task appears complete, call computer_use(action=terminate, status=success) immediately. Never write a plain-text completion marker, and never use Enter or Return as a substitute for termination.
 - Tool arguments must follow the schema exactly. Coordinates must be JSON arrays of two integers, for example [65, 80], never quoted strings like "[65, 80]"."""
 
 
@@ -185,16 +184,14 @@ class WebGymTauCollector:
                 break
 
             api_tool_call_ids = append_assistant_to_api_history(api_messages, assistant, turn_index)
-            actions = tool_calls_to_webgym_actions(tool_calls)
-            action_payloads = [action.model_dump(exclude_none=True) for action in actions]
-            trajectory_actions.append(action_payloads)
-            server_actions, cursor_x, cursor_y = scale_actions_to_screen(
-                actions,
+            server_actions, action_payloads, cursor_x, cursor_y = computer_use_tool_calls_to_server_actions(
+                tool_calls,
                 screen_width=screen_width,
                 screen_height=screen_height,
                 cursor_x=cursor_x,
                 cursor_y=cursor_y,
             )
+            trajectory_actions.append(action_payloads)
 
             action_response = await self.webgym_client.action(
                 request_id=request_id,
@@ -202,7 +199,7 @@ class WebGymTauCollector:
                 include_a11y=self.include_a11y,
                 actions=server_actions,
             )
-            action_types = {action.action_type for action in actions}
+            action_types = {action["action_type"] for action in action_payloads}
             if action_types & {"DONE", "FAIL"}:
                 terminated = True
                 termination_reason = "model_done" if "DONE" in action_types else "model_fail"

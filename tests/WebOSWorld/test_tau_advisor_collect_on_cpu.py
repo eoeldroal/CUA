@@ -26,8 +26,8 @@ class _FakeQwenClient:
                     {
                         "type": "function",
                         "function": {
-                            "name": "CLICK",
-                            "arguments": {"coordinate": [10, 10]},
+                            "name": "computer_use",
+                            "arguments": {"action": "left_click", "coordinate": [10, 10]},
                         },
                     }
                 ],
@@ -40,8 +40,8 @@ class _FakeQwenClient:
                     {
                         "type": "function",
                         "function": {
-                            "name": "CLICK",
-                            "arguments": {"coordinate": [20, 20]},
+                            "name": "computer_use",
+                            "arguments": {"action": "left_click", "coordinate": [20, 20]},
                         },
                     }
                 ],
@@ -54,8 +54,8 @@ class _FakeQwenClient:
                     {
                         "type": "function",
                         "function": {
-                            "name": "CLICK",
-                            "arguments": {"coordinate": [500, 500]},
+                            "name": "computer_use",
+                            "arguments": {"action": "left_click", "coordinate": [500, 500]},
                         },
                     }
                 ],
@@ -68,8 +68,8 @@ class _FakeQwenClient:
                     {
                         "type": "function",
                         "function": {
-                            "name": "CLICK",
-                            "arguments": {"coordinate": [70, 139]},
+                            "name": "computer_use",
+                            "arguments": {"action": "left_click", "coordinate": [70, 139]},
                         },
                     }
                 ],
@@ -82,8 +82,8 @@ class _FakeQwenClient:
                     {
                         "type": "function",
                         "function": {
-                            "name": "DONE",
-                            "arguments": {},
+                            "name": "computer_use",
+                            "arguments": {"action": "terminate", "status": "success"},
                         },
                     }
                 ],
@@ -155,23 +155,41 @@ def _tool_schemas():
         {
             "type": "function",
             "function": {
-                "name": "CLICK",
-                "description": "Click.",
+                "name": "computer_use",
+                "description": "A100-style computer-use action interface.",
                 "parameters": {
                     "type": "object",
-                    "properties": {"coordinate": {"type": "array"}},
-                    "required": ["coordinate"],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "key",
+                                "type",
+                                "mouse_move",
+                                "left_click",
+                                "left_click_drag",
+                                "right_click",
+                                "middle_click",
+                                "double_click",
+                                "triple_click",
+                                "scroll",
+                                "hscroll",
+                                "wait",
+                                "terminate",
+                                "answer",
+                            ],
+                        },
+                        "keys": {"type": "array"},
+                        "text": {"type": "string"},
+                        "coordinate": {"type": "array"},
+                        "pixels": {"type": "number"},
+                        "time": {"type": "number"},
+                        "status": {"type": "string", "enum": ["success", "failure"]},
+                    },
+                    "required": ["action"],
                 },
             },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "DONE",
-                "description": "Done.",
-                "parameters": {"type": "object", "properties": {}, "required": []},
-            },
-        },
+        }
     ]
 
 
@@ -190,7 +208,14 @@ def test_qwen_advice_messages_pass_private_correction_without_reviewer_metadata(
             "role": "assistant",
             "content": "",
             "reasoning_content": "I will click the center.",
-            "tool_calls": [{"function": {"name": "CLICK", "arguments": {"coordinate": [500, 500]}}}],
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "computer_use",
+                        "arguments": {"action": "left_click", "coordinate": [500, 500]},
+                    }
+                }
+            ],
         },
         advisor_advice="Use the visible header, not the center of the page.",
         image_data_url="data:image/png;base64,AAAA",
@@ -237,9 +262,9 @@ def test_advisor_distilled_collector_uses_scheduled_advisor_and_keeps_trace_sepa
     assert trajectory.reward == 1.0
     assert trajectory.terminated is True
     assert trajectory.actions == [
-        [{"action_type": "CLICK", "coordinate": [10, 10]}],
-        [{"action_type": "CLICK", "coordinate": [20, 20]}],
-        [{"action_type": "CLICK", "coordinate": [70, 139]}],
+        [{"action_type": "CLICK", "coordinate": [10, 10], "button": "left"}],
+        [{"action_type": "CLICK", "coordinate": [20, 20], "button": "left"}],
+        [{"action_type": "CLICK", "coordinate": [70, 139], "button": "left"}],
         [{"action_type": "DONE"}],
     ]
     assert webgym_client.actions[2] == [
@@ -250,8 +275,14 @@ def test_advisor_distilled_collector_uses_scheduled_advisor_and_keeps_trace_sepa
     assert len(advisor_client.requests) == 1
     assert len(result.advisor_traces) == 1
     assert result.advisor_traces[0].turn_index == 3
-    assert result.advisor_traces[0].qwen_draft["tool_calls"][0]["function"]["arguments"] == {"coordinate": [500, 500]}
-    assert result.advisor_traces[0].qwen_final["tool_calls"][0]["function"]["arguments"] == {"coordinate": [70, 139]}
+    assert result.advisor_traces[0].qwen_draft["tool_calls"][0]["function"]["arguments"] == {
+        "action": "left_click",
+        "coordinate": [500, 500],
+    }
+    assert result.advisor_traces[0].qwen_final["tool_calls"][0]["function"]["arguments"] == {
+        "action": "left_click",
+        "coordinate": [70, 139],
+    }
     assert result.advisor_traces[0].advisor_advice.startswith("Do not click the center")
 
     first_advisor_request = advisor_client.requests[0]
@@ -259,18 +290,28 @@ def test_advisor_distilled_collector_uses_scheduled_advisor_and_keeps_trace_sepa
     assert first_advisor_request["observations"][0]["observation_text"] == "Spreadsheet is open."
     advisor_transcript = json.dumps(first_advisor_request["trajectory_messages"], ensure_ascii=False)
     assert first_advisor_request["trajectory_actions"] == [
-        [{"action_type": "CLICK", "coordinate": [10, 10]}],
-        [{"action_type": "CLICK", "coordinate": [20, 20]}],
+        [{"action_type": "CLICK", "coordinate": [10, 10], "button": "left"}],
+        [{"action_type": "CLICK", "coordinate": [20, 20], "button": "left"}],
     ]
     assert "I will select the first visible header area" in advisor_transcript
     assert "I will refine the selection" in advisor_transcript
     assert "Header cell is selected." in first_advisor_request["observations"][2]["observation_text"]
 
     assistant_messages = [message for message in trajectory.tau_messages if message["role"] == "assistant"]
-    assert assistant_messages[0]["tool_calls"][0]["function"]["arguments"] == {"coordinate": [10, 10]}
-    assert assistant_messages[1]["tool_calls"][0]["function"]["arguments"] == {"coordinate": [20, 20]}
+    assert assistant_messages[0]["tool_calls"][0]["function"]["name"] == "computer_use"
+    assert assistant_messages[0]["tool_calls"][0]["function"]["arguments"] == {
+        "action": "left_click",
+        "coordinate": [10, 10],
+    }
+    assert assistant_messages[1]["tool_calls"][0]["function"]["arguments"] == {
+        "action": "left_click",
+        "coordinate": [20, 20],
+    }
     assert assistant_messages[2]["reasoning_content"].startswith("The header cells are in the top-left")
-    assert assistant_messages[2]["tool_calls"][0]["function"]["arguments"] == {"coordinate": [70, 139]}
+    assert assistant_messages[2]["tool_calls"][0]["function"]["arguments"] == {
+        "action": "left_click",
+        "coordinate": [70, 139],
+    }
     assert "I will click the middle" not in serialized_tau
     assert "Do not click the center" not in serialized_tau
     assert "Reviewer advice" not in serialized_tau

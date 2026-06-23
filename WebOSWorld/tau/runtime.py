@@ -81,27 +81,13 @@ def api_observation_content(
     if instruction:
         text_parts.append(f"Task: {instruction}")
     text_parts.append(f"{turn_label}: {observation_text or 'Use the screenshot to decide the next action.'}")
-    text_parts.append("Call exactly one action tool. Call DONE only when the task is complete.")
+    text_parts.append(
+        "Call exactly one computer_use tool. Use action=terminate with status=success only when the task is complete."
+    )
     content: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(text_parts)}]
     if image_data_url:
         content.append({"type": "image_url", "image_url": {"url": image_data_url}})
     return content
-
-
-def tool_calls_to_webgym_actions(tool_calls: list[dict[str, Any]]) -> list[WebOsGymAction]:
-    actions: list[WebOsGymAction] = []
-    for tool_call in tool_calls:
-        function = tool_call.get("function")
-        if not isinstance(function, dict):
-            raise ValueError("tool_call.function must be a dict")
-        name = function.get("name")
-        if not isinstance(name, str) or not name:
-            raise ValueError("tool_call.function.name must be a non-empty string")
-        arguments = function.get("arguments") or {}
-        if not isinstance(arguments, dict):
-            raise ValueError(f"tool_call arguments for {name!r} must be a dict")
-        actions.append(WebOsGymAction(action_type=name, **arguments))
-    return actions
 
 
 def _scale_relative_coordinate(value: int, screen_extent: int, axis_name: str) -> int:
@@ -137,6 +123,35 @@ _PLAYWRIGHT_KEY_ALIASES = {
 }
 
 
+COMPUTER_USE_TOOL_NAME = "computer_use"
+COMPUTER_USE_ACTIONS = {
+    "key",
+    "type",
+    "mouse_move",
+    "left_click",
+    "left_click_drag",
+    "right_click",
+    "middle_click",
+    "double_click",
+    "triple_click",
+    "scroll",
+    "hscroll",
+    "wait",
+    "terminate",
+    "answer",
+}
+COMPUTER_USE_MODIFIED_ACTIONS = {
+    "left_click",
+    "left_click_drag",
+    "right_click",
+    "middle_click",
+    "double_click",
+    "triple_click",
+    "scroll",
+    "hscroll",
+}
+
+
 def _normalize_key(value: Any) -> Any:
     if not isinstance(value, str):
         return value
@@ -149,7 +164,169 @@ def _normalize_key(value: Any) -> Any:
     return normalized
 
 
-def scale_actions_to_screen(
+def _is_combo_key_string(value: Any) -> bool:
+    return isinstance(value, str) and "+" in value
+
+
+def _extract_coordinate_pair(value: Any) -> list[int] | None:
+    if not isinstance(value, list | tuple) or len(value) < 2:
+        return None
+    try:
+        x = int(value[0])
+        y = int(value[1])
+    except (TypeError, ValueError):
+        return None
+    return [x, y]
+
+
+def _coordinate(
+    arguments: dict[str, Any],
+    action_name: str,
+    *,
+    required: bool = True,
+    default_origin: bool = False,
+) -> list[int] | None:
+    pair = _extract_coordinate_pair(arguments.get("coordinate"))
+    if pair is None:
+        if default_origin:
+            return [0, 0]
+        if not required:
+            return None
+        raise ValueError(f"computer_use action {action_name!r} requires coordinate as [x, y]")
+    return pair
+
+
+def _numeric_pixels(arguments: dict[str, Any], action_name: str) -> int:
+    pixels = arguments.get("pixels")
+    if pixels is None or isinstance(pixels, bool):
+        raise ValueError(f"computer_use action {action_name!r} requires numeric pixels")
+    try:
+        return int(pixels)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"computer_use action {action_name!r} requires numeric pixels") from exc
+
+
+def _positive_duration(arguments: dict[str, Any]) -> float | None:
+    value = arguments.get("time")
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("computer_use action 'wait' requires numeric time")
+    try:
+        duration = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("computer_use action 'wait' requires numeric time") from exc
+    if duration <= 0:
+        raise ValueError("computer_use action 'wait' requires positive time")
+    return duration
+
+
+def _keys(arguments: dict[str, Any]) -> list[Any]:
+    keys = arguments.get("keys")
+    if not isinstance(keys, list) or not keys:
+        raise ValueError("computer_use action 'key' requires a non-empty keys array")
+    return keys
+
+
+def _modifier_keys(text: Any) -> list[Any]:
+    if not isinstance(text, str) or not text.strip():
+        return []
+    keys = []
+    for part in text.split("+"):
+        key = part.strip()
+        if key:
+            keys.append(_normalize_key(key))
+    return keys
+
+
+def _wrap_modifiers(raw_actions: list[dict[str, Any]], arguments: dict[str, Any]) -> list[dict[str, Any]]:
+    action_name = arguments.get("action")
+    if action_name not in COMPUTER_USE_MODIFIED_ACTIONS:
+        return raw_actions
+    modifier_keys = _modifier_keys(arguments.get("text"))
+    if not modifier_keys:
+        return raw_actions
+    key_downs = [{"action_type": "KEY_DOWN", "key": key} for key in modifier_keys]
+    key_ups = [{"action_type": "KEY_UP", "key": key} for key in reversed(modifier_keys)]
+    return key_downs + raw_actions + key_ups
+
+
+def computer_use_arguments_to_raw_actions(
+    arguments: dict[str, Any],
+    *,
+    has_known_cursor: bool = False,
+) -> list[WebOsGymAction]:
+    action_name = arguments.get("action")
+    if not isinstance(action_name, str) or not action_name.strip():
+        raise ValueError("computer_use requires parameter: action")
+    action_name = action_name.strip()
+    if action_name not in COMPUTER_USE_ACTIONS:
+        raise ValueError(f"computer_use.action must be one of {sorted(COMPUTER_USE_ACTIONS)}, got {action_name!r}")
+
+    if action_name == "mouse_move":
+        raw_actions = [{"action_type": "MOVE_TO", "coordinate": _coordinate(arguments, action_name, default_origin=True)}]
+    elif action_name == "left_click":
+        raw_action = {"action_type": "CLICK", "button": "left"}
+        coordinate = _coordinate(arguments, action_name, required=False)
+        if coordinate is not None:
+            raw_action["coordinate"] = coordinate
+        elif not has_known_cursor:
+            raw_action["coordinate"] = [0, 0]
+        raw_actions = [raw_action]
+    elif action_name == "right_click":
+        raw_action = {"action_type": "RIGHT_CLICK"}
+        coordinate = _coordinate(arguments, action_name, required=False)
+        if coordinate is not None:
+            raw_action["coordinate"] = coordinate
+        elif not has_known_cursor:
+            raw_action["coordinate"] = [0, 0]
+        raw_actions = [raw_action]
+    elif action_name == "middle_click":
+        raw_action = {"action_type": "CLICK", "button": "middle"}
+        coordinate = _coordinate(arguments, action_name, required=False)
+        if coordinate is not None:
+            raw_action["coordinate"] = coordinate
+        elif not has_known_cursor:
+            raw_action["coordinate"] = [0, 0]
+        raw_actions = [raw_action]
+    elif action_name in {"double_click", "triple_click"}:
+        raw_action = {"action_type": "DOUBLE_CLICK"}
+        coordinate = _coordinate(arguments, action_name, required=False)
+        if coordinate is not None:
+            raw_action["coordinate"] = coordinate
+        elif not has_known_cursor:
+            raw_action["coordinate"] = [0, 0]
+        raw_actions = [raw_action]
+    elif action_name == "left_click_drag":
+        raw_actions = [{"action_type": "DRAG_TO", "coordinate": _coordinate(arguments, action_name, default_origin=True)}]
+    elif action_name == "type":
+        text = arguments.get("text")
+        if not isinstance(text, str):
+            raise ValueError("computer_use action 'type' requires text")
+        raw_actions = [{"action_type": "TYPING", "text": text}]
+    elif action_name == "key":
+        keys = _keys(arguments)
+        if len(keys) == 1 and not _is_combo_key_string(keys[0]):
+            raw_actions = [{"action_type": "PRESS", "key": keys[0]}]
+        else:
+            raw_actions = [{"action_type": "HOTKEY", "keys": keys}]
+    elif action_name in {"scroll", "hscroll"}:
+        raw_actions = [{"action_type": "SCROLL", "dy": _numeric_pixels(arguments, action_name)}]
+    elif action_name == "wait":
+        raw_action = {"action_type": "WAIT"}
+        duration = _positive_duration(arguments)
+        if duration is not None:
+            raw_action["duration"] = duration
+        raw_actions = [raw_action]
+    elif action_name in {"terminate", "answer"}:
+        raw_actions = [{"action_type": "DONE"}]
+    else:
+        raise ValueError(f"Unsupported computer_use action: {action_name}")
+
+    return [WebOsGymAction(**payload) for payload in _wrap_modifiers(raw_actions, arguments)]
+
+
+def _scale_actions_to_screen(
     actions: list[WebOsGymAction],
     *,
     screen_width: int,
@@ -169,7 +346,7 @@ def scale_actions_to_screen(
             elif action.x is not None and action.y is not None:
                 pixel_x = _scale_relative_coordinate(int(action.x), screen_width, "x")
                 pixel_y = _scale_relative_coordinate(int(action.y), screen_height, "y")
-            elif action_type == "CLICK" and cursor_x is not None and cursor_y is not None:
+            elif cursor_x is not None and cursor_y is not None:
                 pixel_x, pixel_y = cursor_x, cursor_y
             else:
                 raise ValueError(f"{action_type} requires coordinate or known cursor position")
@@ -185,8 +362,53 @@ def scale_actions_to_screen(
             payload["key"] = _normalize_key(action.key)
         elif action_type == "HOTKEY" and action.keys is not None:
             payload["keys"] = [_normalize_key(key) for key in action.keys]
+        elif action_type == "SCROLL":
+            dx = 0 if action.dx is None else int(action.dx)
+            dy = 0 if action.dy is None else int(action.dy)
+            payload["dx"] = -dx
+            payload["dy"] = -dy
         scaled.append(WebOsGymAction(**payload))
     return scaled, cursor_x, cursor_y
+
+
+def computer_use_tool_calls_to_server_actions(
+    tool_calls: list[dict[str, Any]],
+    *,
+    screen_width: int,
+    screen_height: int,
+    cursor_x: int | None = None,
+    cursor_y: int | None = None,
+) -> tuple[list[WebOsGymAction], list[dict[str, Any]], int | None, int | None]:
+    raw_actions: list[WebOsGymAction] = []
+    server_actions: list[WebOsGymAction] = []
+    for tool_call in tool_calls:
+        function = tool_call.get("function")
+        if not isinstance(function, dict):
+            raise ValueError("tool_call.function must be a dict")
+        name = function.get("name")
+        if name != COMPUTER_USE_TOOL_NAME:
+            raise ValueError(f"Tau* collection only accepts computer_use tool calls, got {name!r}")
+        arguments = function.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            raise ValueError("computer_use arguments must be a dict")
+        has_known_cursor = cursor_x is not None and cursor_y is not None
+        call_raw_actions = computer_use_arguments_to_raw_actions(arguments, has_known_cursor=has_known_cursor)
+        call_server_actions, cursor_x, cursor_y = _scale_actions_to_screen(
+            call_raw_actions,
+            screen_width=screen_width,
+            screen_height=screen_height,
+            cursor_x=cursor_x,
+            cursor_y=cursor_y,
+        )
+        raw_actions.extend(call_raw_actions)
+        server_actions.extend(call_server_actions)
+
+    terminal_actions = [action for action in raw_actions if action.action_type in {"DONE", "FAIL"}]
+    if terminal_actions and len(raw_actions) != 1:
+        raise ValueError("terminate/answer must be sent as a standalone computer_use call")
+
+    action_payloads = [action.model_dump(exclude_none=True) for action in raw_actions]
+    return server_actions, action_payloads, cursor_x, cursor_y
 
 
 def append_assistant_to_api_history(

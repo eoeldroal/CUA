@@ -21,7 +21,7 @@ def _trajectory(task_id: str) -> WebGymTauTrajectory:
                 "tool_calls": [
                     {
                         "type": "function",
-                        "function": {"name": "DONE", "arguments": {}},
+                        "function": {"name": "computer_use", "arguments": {"action": "terminate", "status": "success"}},
                     }
                 ],
             },
@@ -60,7 +60,16 @@ def test_build_advisor_collect_one_task_uses_separate_qwen_and_anthropic_clients
                         turn_index=1,
                         qwen_draft={"tool_calls": []},
                         advisor_advice="click the target cell",
-                        qwen_final={"tool_calls": [{"function": {"name": "DONE", "arguments": {}}}]},
+                        qwen_final={
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "computer_use",
+                                        "arguments": {"action": "terminate", "status": "success"},
+                                    }
+                                }
+                            ]
+                        },
                     )
                 ],
             )

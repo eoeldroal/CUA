@@ -253,24 +253,48 @@ class TauTeacherClient:
         return assistant_message_from_openai_message(message), response
 
 
-def _click_tool_schema() -> dict[str, Any]:
+def _computer_use_tool_schema() -> dict[str, Any]:
     return {
         "type": "function",
         "function": {
-            "name": "CLICK",
-            "description": "Click at a coordinate in the 1000x1000 coordinate system.",
+            "name": "computer_use",
+            "description": "A100-style computer-use action interface.",
             "parameters": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "key",
+                            "type",
+                            "mouse_move",
+                            "left_click",
+                            "left_click_drag",
+                            "right_click",
+                            "middle_click",
+                            "double_click",
+                            "triple_click",
+                            "scroll",
+                            "hscroll",
+                            "wait",
+                            "terminate",
+                            "answer",
+                        ],
+                    },
+                    "keys": {"type": "array"},
+                    "text": {"type": "string"},
                     "coordinate": {
                         "type": "array",
                         "items": {"type": "integer", "minimum": 0, "maximum": 999},
                         "minItems": 2,
                         "maxItems": 2,
-                    }
+                    },
+                    "pixels": {"type": "number"},
+                    "time": {"type": "number"},
+                    "status": {"type": "string", "enum": ["success", "failure"]},
                 },
-                "required": ["coordinate"],
+                "required": ["action"],
             },
         },
     }
@@ -280,13 +304,13 @@ def _smoke_messages(mode: str) -> tuple[list[dict[str, Any]], list[dict[str, Any
     if mode == "tool":
         return (
             [
-                {"role": "system", "content": "Use exactly one tool call when an action is required."},
+                {"role": "system", "content": "Use exactly one computer_use tool call when an action is required."},
                 {
                     "role": "user",
-                    "content": "A settings icon is centered at coordinate [123, 456]. Click it.",
+                    "content": "A settings icon is centered at coordinate [123, 456]. Click it with action=left_click.",
                 },
             ],
-            [_click_tool_schema()],
+            [_computer_use_tool_schema()],
         )
     return (
         [

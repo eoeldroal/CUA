@@ -4,6 +4,7 @@ from WebOSWorld.tau.runtime import (
     ObservationRecorder,
     append_assistant_to_api_history,
     append_observation_to_api_history,
+    computer_use_tool_calls_to_server_actions,
     image_size,
     image_to_data_url,
 )
@@ -51,7 +52,10 @@ def test_api_history_helpers_omit_reasoning_and_add_tool_result_then_observation
         "tool_calls": [
             {
                 "type": "function",
-                "function": {"name": "CLICK", "arguments": {"coordinate": [100, 200]}},
+                "function": {
+                    "name": "computer_use",
+                    "arguments": {"action": "left_click", "coordinate": [100, 200]},
+                },
             }
         ],
     }
@@ -66,7 +70,9 @@ def test_api_history_helpers_omit_reasoning_and_add_tool_result_then_observation
 
     assert tool_call_ids == ["call_2_0"]
     assert "reasoning_content" not in api_messages[0]
-    assert api_messages[0]["tool_calls"][0]["function"]["arguments"] == '{"coordinate": [100, 200]}'
+    assert api_messages[0]["tool_calls"][0]["function"]["arguments"] == (
+        '{"action": "left_click", "coordinate": [100, 200]}'
+    )
     assert api_messages[1] == {
         "role": "tool",
         "tool_call_id": "call_2_0",
@@ -74,3 +80,64 @@ def test_api_history_helpers_omit_reasoning_and_add_tool_result_then_observation
     }
     assert api_messages[2]["role"] == "user"
     assert api_messages[2]["content"][1]["type"] == "image_url"
+
+
+def _computer_use_call(arguments):
+    return {"type": "function", "function": {"name": "computer_use", "arguments": arguments}}
+
+
+def test_computer_use_execution_helper_handles_modifiers_cursor_wait_and_scroll():
+    server_actions, raw_payloads, cursor_x, cursor_y = computer_use_tool_calls_to_server_actions(
+        [_computer_use_call({"action": "mouse_move", "coordinate": [500, 250]})],
+        screen_width=100,
+        screen_height=50,
+    )
+
+    assert raw_payloads == [{"action_type": "MOVE_TO", "coordinate": [500, 250]}]
+    assert [action.model_dump(exclude_none=True) for action in server_actions] == [
+        {"action_type": "MOVE_TO", "x": 50, "y": 12}
+    ]
+    assert (cursor_x, cursor_y) == (50, 12)
+
+    server_actions, raw_payloads, cursor_x, cursor_y = computer_use_tool_calls_to_server_actions(
+        [_computer_use_call({"action": "left_click", "text": "ctrl+shift"})],
+        screen_width=100,
+        screen_height=50,
+        cursor_x=cursor_x,
+        cursor_y=cursor_y,
+    )
+
+    assert raw_payloads == [
+        {"action_type": "KEY_DOWN", "key": "Control"},
+        {"action_type": "KEY_DOWN", "key": "Shift"},
+        {"action_type": "CLICK", "button": "left"},
+        {"action_type": "KEY_UP", "key": "Shift"},
+        {"action_type": "KEY_UP", "key": "Control"},
+    ]
+    assert [action.model_dump(exclude_none=True) for action in server_actions] == [
+        {"action_type": "KEY_DOWN", "key": "Control"},
+        {"action_type": "KEY_DOWN", "key": "Shift"},
+        {"action_type": "CLICK", "x": 50, "y": 12, "button": "left", "num_clicks": 1},
+        {"action_type": "KEY_UP", "key": "Shift"},
+        {"action_type": "KEY_UP", "key": "Control"},
+    ]
+
+    server_actions, raw_payloads, _, _ = computer_use_tool_calls_to_server_actions(
+        [
+            _computer_use_call({"action": "wait", "time": 1.5}),
+            _computer_use_call({"action": "scroll", "pixels": 7}),
+        ],
+        screen_width=100,
+        screen_height=50,
+        cursor_x=cursor_x,
+        cursor_y=cursor_y,
+    )
+
+    assert raw_payloads == [
+        {"action_type": "WAIT", "duration": 1.5},
+        {"action_type": "SCROLL", "dy": 7},
+    ]
+    assert [action.model_dump(exclude_none=True) for action in server_actions] == [
+        {"action_type": "WAIT", "duration": 1.5},
+        {"action_type": "SCROLL", "dx": 0, "dy": -7},
+    ]
