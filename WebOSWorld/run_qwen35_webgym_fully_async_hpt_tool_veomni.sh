@@ -9,7 +9,7 @@ RUN_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 ROLLOUT_DATA_DIR="${ROLLOUT_DATA_DIR:-${VERL_ROOT}/logs/rollout_data/qwen35_webgym_fully_async_hpt_tool_veomni_${RUN_TIMESTAMP}}"
 # HPT input is one prompt-level parquet dataset. Each row is still an RL prompt
 # row and carries tau_messages for SFT fallback routing.
-WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt_tau_star_457}"
+WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt_tau_pr451_457_rows_444_tau}"
 WEBGYM_HPT_TRAIN_FILE="${WEBGYM_HPT_TRAIN_FILE:-${WEBGYM_HPT_DATASET_DIR}/train.parquet}"
 # FullyAsyncRollouter constructs a validation dataset during startup even when
 # validation is disabled below. Point it at train by default so the tau-star
@@ -18,7 +18,7 @@ WEBGYM_HPT_VAL_FILE="${WEBGYM_HPT_VAL_FILE:-${WEBGYM_HPT_TRAIN_FILE}}"
 WEBGYM_TOOL_CONFIG_PATH="${WEBGYM_TOOL_CONFIG_PATH:-${VERL_ROOT}/WebOSWorld/config/tool_config/webgym_rl_tool_config.yaml}"
 WEBGYM_SYSTEM_PROMPT_PATH="${WEBGYM_SYSTEM_PROMPT_PATH:-${VERL_ROOT}/WebOSWorld/webgym_rl/system_prompt_webgym_rl_action_named.txt}"
 WEBGYM_INITIAL_MODEL_PATH="${WEBGYM_INITIAL_MODEL_PATH:-Qwen/Qwen3.5-9B}"
-WEBGYM_EXPERIMENT_NAME="${WEBGYM_EXPERIMENT_NAME:-qwen35_9b_hpt_tau_star_457_v1}"
+WEBGYM_EXPERIMENT_NAME="${WEBGYM_EXPERIMENT_NAME:-qwen35_9b_hpt_pr451_457_rows_444_tau_v1}"
 # HPT wraps the base policy objective. Keep this as a regular veRL loss mode
 # such as vanilla/cispo/gspo; do not use an HPT-specific loss_mode value.
 # The v1 draft defaults to vanilla because HPT prompt-equal aggregation needs a
@@ -113,7 +113,7 @@ HPT_ROLLOUT_GROUP_ARGS=(
     # interpretation: one RolloutSample is one prompt with rollout.n candidate
     # trajectories. HptRolloutGate computes the prompt-level success probability
     # over this group before deciding RL vs SFT routing.
-    actor_rollout_ref.rollout.n=8
+    actor_rollout_ref.rollout.n=6
 )
 
 HPT_ROLLOUT_LOGPROB_ARGS=(
@@ -138,7 +138,7 @@ HPT_ASYNC_ARGS=(
     async_training.trigger_parameter_sync_step=4
     async_training.require_batches=1
 
-    # Decouple rollout supply from trainer backlog. With rollout.n=8 this keeps
+    # Decouple rollout supply from trainer backlog. With rollout.n=6 this keeps
     # up to 12 prompt groups in flight while allowing only 24 completed prompt
     # groups to wait for learner consumption.
     async_training.max_inflight_prompt_groups=12
@@ -215,10 +215,10 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.val_kwargs.top_p=0.95 \
     actor_rollout_ref.rollout.val_kwargs.top_k=-1 \
     actor_rollout_ref.rollout.val_kwargs.do_sample=True \
-    actor_rollout_ref.rollout.val_kwargs.n=8 \
+    actor_rollout_ref.rollout.val_kwargs.n=6 \
     actor_rollout_ref.rollout.multi_turn.enable=True \
-    actor_rollout_ref.rollout.multi_turn.max_user_turns=60 \
-    actor_rollout_ref.rollout.multi_turn.max_assistant_turns=60 \
+    actor_rollout_ref.rollout.multi_turn.max_user_turns=36 \
+    actor_rollout_ref.rollout.multi_turn.max_assistant_turns=36 \
     actor_rollout_ref.rollout.multi_turn.max_assistant_response_tokens=8192 \
     actor_rollout_ref.rollout.multi_turn.max_parallel_calls=5 \
     "actor_rollout_ref.rollout.multi_turn.tool_config_path=${WEBGYM_TOOL_CONFIG_PATH}" \
@@ -244,7 +244,8 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     trainer.val_before_train=False \
     trainer.save_freq=5 \
     trainer.test_freq=-1 \
-    trainer.resume_mode=disable \
+    trainer.resume_mode=resume_path \
+    "trainer.resume_from_path=${VERL_ROOT}/checkpoints/HPT_main/${WEBGYM_EXPERIMENT_NAME}/global_step_11" \
     trainer.max_actor_ckpt_to_keep=3 \
     "trainer.rollout_data_dir=${ROLLOUT_DATA_DIR}" \
     +ray_kwargs.ray_init.object_store_memory=320000000000 \
