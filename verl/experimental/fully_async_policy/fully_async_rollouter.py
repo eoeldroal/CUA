@@ -15,6 +15,7 @@
 import asyncio
 import multiprocessing
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pprint import pformat
@@ -26,6 +27,7 @@ import ray
 import torch
 
 from verl.experimental.agent_loop.agent_loop import DeferredAgentLoopOutputs
+from verl.experimental.agent_loop.web_osgym_protocol import WebOsGymRemoteError
 from verl.experimental.fully_async_policy.detach_utils import (
     RolloutSample,
     ValidateMetrics,
@@ -56,6 +58,62 @@ def _unwrap_read_timeout_failure(exc: Exception) -> httpx.ReadTimeout | None:
         if isinstance(cause, httpx.ReadTimeout):
             return cause
     return None
+
+
+_DROPPABLE_WEB_OSGYM_ERROR_TYPES = {"TIMEOUT", "RETRYABLE", "UPSTREAM", "gateway_busy"}
+_DROPPABLE_WEB_OSGYM_MESSAGE_MARKERS = ("Deadline exceeded", "Upstream request timed out")
+
+
+def _web_osgym_failure_context_from_text(text: str) -> dict[str, Any] | None:
+    if "Web/OSGym " not in text or " failed" not in text:
+        return None
+
+    error_type_match = re.search(r"error_type=([^,\s]+)", text)
+    error_type = error_type_match.group(1) if error_type_match else None
+    is_droppable = error_type in _DROPPABLE_WEB_OSGYM_ERROR_TYPES or any(
+        marker in text for marker in _DROPPABLE_WEB_OSGYM_MESSAGE_MARKERS
+    )
+    if not is_droppable:
+        return None
+
+    op_match = re.search(r"Web/OSGym\s+([^\s]+)\s+failed", text)
+    session_match = re.search(r"session_id=([^,\s]+)", text)
+    message_match = re.search(r"message=(.*)", text)
+    return {
+        "op": op_match.group(1) if op_match else None,
+        "session_id": session_match.group(1) if session_match else None,
+        "error_type": error_type,
+        "message": message_match.group(1) if message_match else None,
+    }
+
+
+def _unwrap_web_osgym_infra_failure(exc: Exception) -> dict[str, Any] | None:
+    if isinstance(exc, WebOsGymRemoteError):
+        context = _web_osgym_failure_context_from_text(str(exc))
+        if context is not None:
+            context.update(
+                {
+                    "op": exc.op,
+                    "session_id": exc.session_id,
+                    "task_id": exc.task_id,
+                    "error_type": exc.error_type,
+                    "message": exc.message,
+                }
+            )
+        return context
+
+    as_instanceof_cause = getattr(exc, "as_instanceof_cause", None)
+    if callable(as_instanceof_cause):
+        try:
+            cause = as_instanceof_cause()
+        except Exception:
+            cause = None
+        if isinstance(cause, Exception):
+            context = _unwrap_web_osgym_infra_failure(cause)
+            if context is not None:
+                return context
+
+    return _web_osgym_failure_context_from_text(str(exc))
 
 
 def _extract_rollout_sample_log_context(rollout_sample: RolloutSample) -> dict[str, Any]:
@@ -692,6 +750,20 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                     context_suffix = f" {context_suffix}"
                 print(
                     "[FullyAsyncRollouter] Dropped timeout sample group "
+                    f"sample_id={rollout_sample.sample_id!r}{context_suffix} before queue put"
+                )
+                return
+            web_osgym_context = _unwrap_web_osgym_infra_failure(exc)
+            if web_osgym_context is not None:
+                self.timeout_dropped_samples += 1
+                self.processed_sample_count += 1
+                log_context = _extract_rollout_sample_log_context(rollout_sample)
+                log_context.update(web_osgym_context)
+                context_suffix = " ".join(f"{key}={value!r}" for key, value in log_context.items() if value is not None)
+                if context_suffix:
+                    context_suffix = f" {context_suffix}"
+                print(
+                    "[FullyAsyncRollouter] Dropped Web/OSGym infra-failed sample group "
                     f"sample_id={rollout_sample.sample_id!r}{context_suffix} before queue put"
                 )
                 return

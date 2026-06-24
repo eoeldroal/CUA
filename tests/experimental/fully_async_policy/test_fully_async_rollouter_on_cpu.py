@@ -9,6 +9,7 @@ import torch
 from tensordict import TensorDict
 
 from verl.experimental.agent_loop.agent_loop import AgentLoopMetrics, AgentLoopOutput, AgentLoopWorker
+from verl.experimental.agent_loop.web_osgym_protocol import WebOsGymRemoteError
 from verl.experimental.fully_async_policy.detach_utils import RolloutSample
 from verl.experimental.fully_async_policy.detach_utils import prepare_single_generation_data
 from verl.experimental.fully_async_policy.fully_async_rollouter import FullyAsyncRollouter
@@ -50,6 +51,17 @@ class _FakeMessageQueueClient:
 class _FakeWrappedTimeout(Exception):
     def as_instanceof_cause(self):
         return httpx.ReadTimeout("wrapped timeout")
+
+
+class _FakeWrappedWebOsGymRewardTimeout(Exception):
+    def as_instanceof_cause(self):
+        return WebOsGymRemoteError(
+            op="reward",
+            session_id=1807972803,
+            task_id="spreadsheet_create_demographic_proportion_summary_tables_3_5",
+            error_type="TIMEOUT",
+            message="Deadline exceeded in observe",
+        )
 
 
 class _FakeHptGate:
@@ -422,6 +434,95 @@ async def test_process_single_sample_streaming_drops_wrapped_timeout_failure():
     sample = RolloutSample(
         full_batch=SimpleNamespace(non_tensor_batch={"task_id": ["task-xyz"], "index": [3]}),
         sample_id="sample_wrapped",
+        epoch=0,
+        rollout_status={},
+    )
+
+    await rollouter._process_single_sample_streaming(sample)
+
+    assert rollouter.timeout_dropped_samples == 1
+    assert rollouter.processed_sample_count == 1
+    assert rollouter.message_queue_client.samples == []
+
+
+@pytest.mark.asyncio
+async def test_process_single_sample_streaming_drops_web_osgym_reward_timeout_before_queue(capsys):
+    exc = WebOsGymRemoteError(
+        op="reward",
+        session_id=1807972803,
+        task_id="spreadsheet_create_demographic_proportion_summary_tables_3_5",
+        error_type="TIMEOUT",
+        message="Deadline exceeded in observe",
+    )
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.async_rollout_manager = _FakeManager(exc=exc)
+    rollouter.message_queue_client = _FakeMessageQueueClient()
+    rollouter.total_generated_samples = 0
+    rollouter.dropped_stale_samples = 0
+    rollouter.timeout_dropped_samples = 0
+    rollouter.processed_sample_count = 0
+    sample = RolloutSample(
+        full_batch=SimpleNamespace(non_tensor_batch={"task_id": ["task-xyz"], "index": [3]}),
+        sample_id="sample_web_osgym_reward_timeout",
+        epoch=0,
+        rollout_status={},
+    )
+
+    await rollouter._process_single_sample_streaming(sample)
+
+    captured = capsys.readouterr()
+    assert "Dropped Web/OSGym infra-failed sample group" in captured.out
+    assert "sample_web_osgym_reward_timeout" in captured.out
+    assert "op='reward'" in captured.out
+    assert "error_type='TIMEOUT'" in captured.out
+    assert rollouter.timeout_dropped_samples == 1
+    assert rollouter.processed_sample_count == 1
+    assert rollouter.total_generated_samples == 0
+    assert rollouter.message_queue_client.samples == []
+
+
+@pytest.mark.asyncio
+async def test_process_single_sample_streaming_drops_wrapped_web_osgym_reward_timeout():
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.async_rollout_manager = _FakeManager(exc=_FakeWrappedWebOsGymRewardTimeout())
+    rollouter.message_queue_client = _FakeMessageQueueClient()
+    rollouter.total_generated_samples = 0
+    rollouter.dropped_stale_samples = 0
+    rollouter.timeout_dropped_samples = 0
+    rollouter.processed_sample_count = 0
+    sample = RolloutSample(
+        full_batch=SimpleNamespace(non_tensor_batch={"task_id": ["task-xyz"], "index": [3]}),
+        sample_id="sample_wrapped_web_osgym",
+        epoch=0,
+        rollout_status={},
+    )
+
+    await rollouter._process_single_sample_streaming(sample)
+
+    assert rollouter.timeout_dropped_samples == 1
+    assert rollouter.processed_sample_count == 1
+    assert rollouter.message_queue_client.samples == []
+
+
+@pytest.mark.asyncio
+async def test_process_single_sample_streaming_drops_ray_wrapped_web_osgym_reward_timeout_string():
+    exc = RuntimeError(
+        "Task generation_task failed with exception: Failed to deserialize exception. "
+        "Original exception: ray.exceptions.RayTaskError: Web/OSGym reward failed, "
+        "session_id=1807972803, "
+        "task_id='spreadsheet_create_demographic_proportion_summary_tables_3_5', "
+        "error_type=TIMEOUT, message=Deadline exceeded in observe"
+    )
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.async_rollout_manager = _FakeManager(exc=exc)
+    rollouter.message_queue_client = _FakeMessageQueueClient()
+    rollouter.total_generated_samples = 0
+    rollouter.dropped_stale_samples = 0
+    rollouter.timeout_dropped_samples = 0
+    rollouter.processed_sample_count = 0
+    sample = RolloutSample(
+        full_batch=SimpleNamespace(non_tensor_batch={"task_id": ["task-xyz"], "index": [3]}),
+        sample_id="sample_ray_wrapped_web_osgym",
         epoch=0,
         rollout_status={},
     )
