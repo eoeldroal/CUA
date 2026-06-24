@@ -7,8 +7,10 @@ import torch
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for the HPT Ray/GPU smoke test.")
 def test_hpt_loss_runs_backward_inside_ray_gpu_actor():
+    started_ray = False
     if not ray.is_initialized():
         ray.init(num_cpus=2, num_gpus=1, include_dashboard=False, ignore_reinit_error=True)
+        started_ray = True
 
     @ray.remote(num_gpus=0.01)
     class _HptGpuActor:
@@ -81,8 +83,12 @@ def test_hpt_loss_runs_backward_inside_ray_gpu_actor():
                 "device": torch.cuda.get_device_name(0),
             }
 
-    actor = _HptGpuActor.remote()
-    result = ray.get(actor.run.remote())
+    try:
+        actor = _HptGpuActor.remote()
+        result = ray.get(actor.run.remote())
+    finally:
+        if started_ray:
+            ray.shutdown()
 
     assert result["loss"] == pytest.approx(-1.2)
     assert result["grad"][0] == pytest.approx([-0.2, -0.2])

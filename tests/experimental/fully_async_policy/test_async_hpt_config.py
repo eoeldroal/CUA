@@ -29,8 +29,13 @@ def _hpt_config(**overrides):
                     },
                 },
                 "rollout": {
+                    "mode": "async",
+                    "n": 6,
                     "calculate_log_probs": True,
                 },
+            },
+            "async_training": {
+                "partial_rollout": False,
             },
         }
     )
@@ -61,6 +66,50 @@ def test_validate_async_hpt_config_accepts_v1_contract():
     assert hpt_config.rl_old_logprob_source == "rollout"
     assert hpt_config.tau_messages_key == "tau_messages"
     assert hpt_config.fail_on_missing_tau is False
+    assert hpt_config.trajectory_scheduler.enabled is False
+
+
+def test_validate_async_hpt_config_accepts_trajectory_scheduler_gate():
+    hpt_config = validate_async_hpt_config(_hpt_config(**{"async_hpt.trajectory_scheduler.enabled": True}))
+
+    assert hpt_config.trajectory_scheduler.enabled is True
+
+
+def test_validate_async_hpt_config_rejects_trajectory_scheduler_without_hpt():
+    config = _hpt_config(
+        **{
+            "async_hpt.enabled": False,
+            "async_hpt.trajectory_scheduler.enabled": True,
+            "async_hpt.tau_dataset_path": None,
+        }
+    )
+
+    with pytest.raises(ValueError, match="trajectory_scheduler.*requires async_hpt.enabled=true"):
+        validate_async_hpt_config(config)
+
+
+def test_validate_async_hpt_config_rejects_trajectory_scheduler_without_async_rollout():
+    config = _hpt_config(
+        **{
+            "async_hpt.trajectory_scheduler.enabled": True,
+            "actor_rollout_ref.rollout.mode": "sync",
+        }
+    )
+
+    with pytest.raises(ValueError, match="trajectory_scheduler.*rollout.mode=async"):
+        validate_async_hpt_config(config)
+
+
+def test_validate_async_hpt_config_rejects_trajectory_scheduler_with_partial_rollout():
+    config = _hpt_config(
+        **{
+            "async_hpt.trajectory_scheduler.enabled": True,
+            "async_training.partial_rollout": True,
+        }
+    )
+
+    with pytest.raises(ValueError, match="trajectory_scheduler.*partial_rollout=False"):
+        validate_async_hpt_config(config)
 
 
 def test_validate_async_hpt_config_disabled_is_noop_for_hpt_specific_contracts():

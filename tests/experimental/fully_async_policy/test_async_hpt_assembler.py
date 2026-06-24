@@ -367,6 +367,8 @@ def test_hpt_assembly_mixes_rl_and_sft_with_common_schema_and_prompt_equal_denom
     assert batch.batch["hpt_seq_weight"].tolist() == pytest.approx([0.25, 0.25, 0.25, 0.25, 1.0])
     assert batch.batch["hpt_loss_denominator"].tolist() == pytest.approx([2.0] * 5)
     assert set(["rollout_log_probs", "rm_scores", "hpt_is_sft", "hpt_seq_weight"]).issubset(batch.batch.keys())
+    assert batch.non_tensor_batch["processing_times"][:4].tolist() == pytest.approx([0.11] * 4)
+    assert batch.non_tensor_batch["tool_calls_times"][:4].tolist() == pytest.approx([0.03] * 4)
 
 
 def test_hpt_assembly_fails_closed_when_sft_route_payload_is_not_hpt_payload():

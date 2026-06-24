@@ -67,6 +67,7 @@ HPT_CONFIG_ARGS=(
     async_hpt.gamma=0.0
     "async_hpt.tau_dataset_path=${WEBGYM_HPT_TRAIN_FILE}"
     async_hpt.tau_messages_key=tau_messages
+    async_hpt.trajectory_scheduler.enabled=True
 )
 
 HPT_INHERITED_SAMPLE_SHAPE_ARGS=(

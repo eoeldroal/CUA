@@ -6,6 +6,46 @@
 
 **Tech Stack:** Python, Ray actors, asyncio, veRL `DataProto`, WebOSGym agent loop, HPT `HptRolloutGate`, fully async `MessageQueue`.
 
+## Implemented V1 Scope
+
+The first implementation keeps the change intentionally small:
+
+```text
+async_hpt.trajectory_scheduler.enabled = true
+  -> HPT-only scheduler path
+  -> one-row trajectory attempts are submitted independently
+  -> prompt-level payload is reconstructed only after rollout.n valid attempts return
+```
+
+The runtime derives trajectory-attempt capacity from the existing prompt-group cap:
+
+```text
+max_concurrent_trajectory_attempts =
+  async_training.max_inflight_prompt_groups * actor_rollout_ref.rollout.n
+```
+
+For the current 12/6 profile this means:
+
+```text
+12 prompt groups * 6 attempts = 72 active trajectory attempts
+```
+
+Completed storage remains bounded by the existing completed prompt-group cap, but the scheduler counts both queued full groups and stranded completed attempts:
+
+```text
+completed_attempt_storage =
+  MessageQueue.queue_size * rollout.n
+  + accumulator.stranded_completed_attempts
+```
+
+For the current 24/6 profile this caps completed attempt storage at:
+
+```text
+24 prompt groups * 6 attempts = 144 completed attempts
+```
+
+V1 does not add wall-clock TTL, retry/top-up, policy-version drop, or trainer-facing shape changes. Those are deliberately deferred until the scheduling-only effect is measured.
+
 ---
 
 ## Current Contract
@@ -91,9 +131,9 @@ Change only the rollouter-internal scheduling boundary:
 
 ```text
 submit trajectory attempts independently
-release trajectory inflight slots as soon as each attempt finishes
-store finished attempts in a prompt_uid/group_uid accumulator
-call HptRolloutGate only when accumulator has rollout.n successful attempts
+release trajectory inflight slots as soon as each valid attempt returns
+store valid returned attempts in a prompt_uid/group_uid accumulator
+call HptRolloutGate only when accumulator has rollout.n completed attempts
 put the same prompt-level RolloutSample shape into MessageQueue
 ```
 
@@ -129,7 +169,7 @@ broken group:
   dropped before trainer queue
 ```
 
-Keep current branch-aware HPT staleness filtering at prompt-group assembly time. The accumulated group still carries per-row `min_global_steps` and `max_global_steps`; add metrics for group version span before introducing a new drop rule.
+Do not introduce a new policy-version drop rule in v1. The accumulated group should preserve existing per-row metadata such as `min_global_steps` and `max_global_steps`, but the scheduler should not interpret those fields or drop groups based on version span.
 
 ## Existing Staleness Controls
 
@@ -215,7 +255,7 @@ fully_async/partial/max_partial_span
 fully_async/count/stale_trajectory_processed
 ```
 
-These are currently observability fields unless `async_hpt.k_max` is enabled.
+These are currently observability fields unless `async_hpt.k_max` is enabled. The trajectory scheduler v1 must not enable `async_hpt.k_max` or add a replacement hard filter.
 
 ## Accumulator-Compatible Staleness Design
 
@@ -241,7 +281,7 @@ stranded_completed_attempts:
   does not consume completed prompt-group budget
 
 completed prompt groups:
-  groups with exactly rollout.n successful attempts
+  groups with exactly rollout.n valid returned attempts
   consumes completed prompt-group budget before HPT gate / queue put
 ```
 
@@ -266,59 +306,23 @@ For the current 12/6 profile:
 
 This preserves the nominal concurrency budget while making slot release real at the trajectory-attempt level.
 
-### Version Semantics
+### Metadata Semantics
 
-Each attempt payload already carries `min_global_steps` and `max_global_steps` through the generation path. A completed accumulator group must preserve those per-row values when reconstructing the prompt-level payload.
+Each attempt payload may carry `min_global_steps` and `max_global_steps` through the generation path. A completed accumulator group must preserve those per-row values when reconstructing the prompt-level payload.
 
-The group should expose these metrics:
-
-```text
-group_min_generation_step = min(row min_global_steps)
-group_max_generation_step = max(row max_global_steps)
-group_version_span = group_max_generation_step - group_min_generation_step
-```
-
-Recommended v1 policy:
-
-```text
-async_hpt.trajectory_scheduler.max_group_version_span = 0
-```
-
-Meaning: only train on accumulated RL groups whose attempts were all generated under the same rollout policy version. This is conservative and keeps HPT group-relative comparisons clean. If this drops too many groups in live runs, relax to `1` only after metrics show it is necessary.
-
-If `async_hpt.k_max` is enabled, apply it after accumulator completion and before queue put. Use a conservative group freshness check:
-
-```text
-current_param_version - group_min_generation_step > k_max
-  -> drop RL group before queue
-```
-
-Using the minimum generation step is stricter than the current max-step check and avoids hiding stale attempts behind one fresh sibling.
-
-SFT route remains exempt after HPT gate, as today.
+v1 does not calculate version span, does not enable `async_hpt.k_max`, and does not add a new policy-version drop rule. This keeps the first scheduler change focused on slot reuse and avoids mixing utilization effects with a new data freshness policy.
 
 ### Wall-Clock Staleness
 
-The accumulator introduces a new failure mode: partial groups can remain open for a long time.
-
-Add explicit wall-clock controls:
+Wall-clock TTL is not part of v1. The current implementation only drops a scheduler group when an attempt explicitly returns one of the existing infrastructure failure signals:
 
 ```text
-async_hpt.trajectory_scheduler.max_attempt_walltime_sec
-async_hpt.trajectory_scheduler.max_group_walltime_sec
+read timeout
+Web/OSGym retryable/upstream failure
+infra_abort marker
 ```
 
-If an attempt or group exceeds the wall-clock budget:
-
-```text
-mark group failed
-cancel or ignore remaining sibling attempts
-drop before HPT gate / queue put
-do not retry
-do not top-up
-```
-
-This matches the existing HPT infra policy: broken groups do not become SFT, do not become RL, and do not enter the trainer queue.
+If long-lived partial groups remain a live bottleneck after v1 measurement, add TTL as a separate feature with tests and metrics. Do not mix that policy change into the first scheduler rollout.
 
 ### Parameter Sync / Abort Semantics
 
@@ -396,7 +400,7 @@ class HptPromptGroupAccumulator:
         """Record one finished attempt or mark its group failed."""
 
     def pop_ready(self) -> list[CompletedHptPromptGroup]:
-        """Return and remove groups with exactly rollout_n successful attempts."""
+        """Return and remove groups with exactly rollout_n valid returned attempts."""
 
     def pop_failed(self) -> list[FailedHptPromptGroup]:
         """Return and remove groups that should be dropped before HPT gate."""
@@ -410,7 +414,7 @@ Required behavior:
 - Reject duplicate `rollout_index` inside the same group.
 - Reject mixed `prompt_uid` inside the same group.
 - Mark a group failed if any attempt fails.
-- Report a group ready only after exactly `rollout.n` successful attempts.
+- Report a group ready only after exactly `rollout.n` valid returned attempts.
 - Preserve row order by `rollout_index` when building the completed group.
 
 ### Task 3: Add One-Row Generation For HPT Scheduler
@@ -446,7 +450,7 @@ The one-row attempt still uses the existing `AgentLoopWorker` and WebOSGym loop.
 - Modify: `verl/experimental/fully_async_policy/fully_async_rollouter.py`
 - Test: `tests/experimental/fully_async_policy/test_hpt_rollout_accumulator.py`
 
-For successful groups:
+For completed groups:
 
 ```text
 length-1 attempt payloads
@@ -477,17 +481,11 @@ Do not hardcode that current non-windowed runs always return `DataProto`; keep t
 Add metrics for the new HPT scheduler path:
 
 ```text
-monitor/active_trajectory_attempts
-monitor/open_prompt_groups
-monitor/ready_prompt_groups
-monitor/stranded_completed_attempts
-monitor/failed_prompt_groups
-monitor/stale_open_prompt_groups
-monitor/walltime_dropped_prompt_groups
-monitor/version_span_dropped_prompt_groups
-monitor/group_completion_gap_p50
-monitor/group_completion_gap_p90
-monitor/group_completion_gap_max
+monitor/active_tasks_size
+monitor/hpt/open_prompt_groups
+monitor/hpt/stranded_completed_attempts
+monitor/hpt/completed_attempt_storage
+static/max_concurrent_trajectories
 ```
 
 Keep existing prompt-group metrics for backward compatibility:
@@ -517,7 +515,6 @@ partial accumulator groups:
 
 completed full group:
   reserve completed slot
-  apply HPT policy-version freshness checks
   run HptRolloutGate
   put prompt-level RolloutSample into MessageQueue
 
@@ -529,11 +526,6 @@ infra-failed group:
 parameter-sync abort:
   mark affected attempts/groups failed
   preserve existing "abort means infra drop" policy
-
-wall-clock stale group:
-  drop before HPT gate
-  do not queue
-  do not retry or top-up in v1
 ```
 
 The existing `HptBatchAssembler`, `filter_hpt_stale_rollout_samples`, and trainer behavior should remain unchanged. If those tests need modification, that is a warning that the scheduler refactor leaked across the intended boundary.

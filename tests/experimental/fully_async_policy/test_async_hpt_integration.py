@@ -19,6 +19,9 @@ from verl.experimental.fully_async_policy.fully_async_rollouter import FullyAsyn
 from verl.experimental.fully_async_policy.fully_async_trainer import FullyAsyncTrainer
 from verl.experimental.fully_async_policy.hpt_gate import build_hpt_rollout_gate
 from verl.experimental.fully_async_policy.hpt_payload import HptSftPayload
+from verl.experimental.fully_async_policy.hpt_rollout_accumulator import (
+    HptPromptGroupAccumulator,
+)
 from verl.utils.dataset.rl_dataset import RLHFDataset, collate_fn
 
 _RollouterImpl = FullyAsyncRollouter.__ray_actor_class__
@@ -127,6 +130,25 @@ class _PromptAwareGenerationManager:
         prompt_uid = full_batch.non_tensor_batch["prompt_uid"][0]
         self.seen_prompt_uids.append(prompt_uid)
         return self.generated_by_prompt_uid[prompt_uid]
+
+
+class _TrajectoryAttemptGenerationManager:
+    def __init__(self, *, scores: list[float], min_step_start: int = 100, max_step_start: int = 200):
+        self.scores = scores
+        self.min_step_start = min_step_start
+        self.max_step_start = max_step_start
+        self.seen_rollout_indexes = []
+
+    async def generate_sequences_single(self, full_batch):
+        assert len(full_batch) == 1
+        rollout_index = int(full_batch.non_tensor_batch["hpt_rollout_index"][0])
+        self.seen_rollout_indexes.append(rollout_index)
+        return _generated_dataproto(
+            scores=[self.scores[rollout_index]],
+            min_step=self.min_step_start + rollout_index,
+            max_step=self.max_step_start + rollout_index,
+            reward_start=0.3 + rollout_index,
+        )
 
 
 class _PickledQueueClient:
@@ -357,14 +379,59 @@ def _make_rollouter(config, generated_by_prompt_uid, queue_client):
     rollouter.timeout_dropped_samples = 0
     rollouter.processed_sample_count = 0
     rollouter.staleness_samples = 0
+    rollouter.completed_samples = 0
     rollouter.active_tasks = set()
     rollouter.pending_queue = asyncio.Queue()
     rollouter.max_required_samples = 12
+    rollouter.max_completed_samples = 100
     rollouter.required_samples = 4
     rollouter.staleness_threshold = 0.5
     rollouter.max_queue_size = 100
     rollouter.max_concurrent_samples = 12
+    rollouter.lock = asyncio.Lock()
     return rollouter
+
+
+def _enable_trajectory_scheduler(config) -> None:
+    OmegaConf.update(config, "async_hpt.trajectory_scheduler.enabled", True, merge=True)
+    OmegaConf.update(config, "actor_rollout_ref.rollout.mode", "async", merge=True)
+    OmegaConf.update(config, "async_training.partial_rollout", False, merge=True)
+
+
+def _make_trajectory_scheduler_rollouter(config, manager, queue_client):
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.config = config
+    rollouter.async_rollout_manager = manager
+    rollouter.message_queue_client = queue_client
+    rollouter.hpt_rollout_gate = build_hpt_rollout_gate(config)
+    rollouter.hpt_rollout_accumulator = HptPromptGroupAccumulator(rollout_n=int(config.actor_rollout_ref.rollout.n))
+    rollouter.hpt_scheduler_groups = {}
+    rollouter.hpt_closed_group_uids = set()
+    rollouter.total_generated_samples = 0
+    rollouter.dropped_stale_samples = 0
+    rollouter.timeout_dropped_samples = 0
+    rollouter.processed_sample_count = 0
+    rollouter.staleness_samples = 0
+    rollouter.completed_samples = 0
+    rollouter.active_tasks = set()
+    rollouter.pending_queue = asyncio.Queue()
+    rollouter.max_required_samples = 12
+    rollouter.max_completed_samples = 100
+    rollouter.required_samples = 1
+    rollouter.staleness_threshold = 0.5
+    rollouter.max_queue_size = 100
+    rollouter.max_concurrent_samples = 12
+    rollouter.max_concurrent_trajectory_attempts = int(config.actor_rollout_ref.rollout.n)
+    rollouter.lock = asyncio.Lock()
+    rollouter.paused = False
+    rollouter._resume_event = asyncio.Event()
+    rollouter._resume_event.set()
+    return rollouter
+
+
+async def _drain_active_tasks(rollouter):
+    while rollouter.active_tasks:
+        await rollouter._wait_for_one_active_task()
 
 
 async def _trainer_get_batch(config, tokenizer, queue_client, required_samples: int):
@@ -376,6 +443,56 @@ async def _trainer_get_batch(config, tokenizer, queue_client, required_samples: 
     trainer.message_queue_client = queue_client
     _epoch, batch = await trainer._get_samples_from_queue()
     return batch
+
+
+@pytest.mark.asyncio
+async def test_hpt_trajectory_scheduler_rollouter_queue_trainer_integration(tmp_path):
+    tau_path = _write_tau_dataset(tmp_path, ["unused-tau-prompt"])
+    config = _config(tau_path, gamma=0.25, beta=0.7)
+    _enable_trajectory_scheduler(config)
+    queue_client = _PickledQueueClient()
+    manager = _TrajectoryAttemptGenerationManager(scores=[1.0, 0.0, 0.5, 1.0])
+    rollouter = _make_trajectory_scheduler_rollouter(config, manager, queue_client)
+    sample = _source_sample("p-scheduler-rl", "sample_scheduler_rl", config)
+
+    await rollouter._submit_hpt_trajectory_attempts(sample)
+    await _drain_active_tasks(rollouter)
+
+    assert manager.seen_rollout_indexes == [0, 1, 2, 3]
+    assert rollouter.total_generated_samples == 1
+    assert rollouter.processed_sample_count == 1
+    assert rollouter.hpt_rollout_gate.statistics() == {
+        "hpt/num_sft_routed": 0,
+        "hpt/num_rl_routed": 1,
+        "hpt/missing_tau_count": 0,
+    }
+    assert len(queue_client.payloads) == 1
+    queued_sample = ray.cloudpickle.loads(queue_client.payloads[0])
+    assert queued_sample.hpt_route.is_sft is False
+    assert queued_sample.hpt_route.prompt_uid == "p-scheduler-rl"
+    assert queued_sample.hpt_route.group_uid == "uid_sample_scheduler_rl"
+    assert isinstance(queued_sample.full_batch, DataProto)
+    assert queued_sample.full_batch.meta_info["metrics"] == [
+        {"generate_sequences": 0.1, "tool_calls": 0.02},
+        {"generate_sequences": 0.1, "tool_calls": 0.02},
+        {"generate_sequences": 0.1, "tool_calls": 0.02},
+        {"generate_sequences": 0.1, "tool_calls": 0.02},
+    ]
+
+    queue_client.read_index = 0
+    batch = await _trainer_get_batch(config, _TinyChatTokenizer(), queue_client, required_samples=1)
+
+    batch.check_consistency()
+    assert len(batch) == 4
+    assert batch.non_tensor_batch["uid"].tolist() == ["uid_sample_scheduler_rl"] * 4
+    assert batch.non_tensor_batch["prompt_uid"].tolist() == ["p-scheduler-rl"] * 4
+    assert batch.non_tensor_batch["processing_times"].tolist() == pytest.approx([0.1] * 4)
+    assert batch.non_tensor_batch["tool_calls_times"].tolist() == pytest.approx([0.02] * 4)
+    assert batch.non_tensor_batch["min_global_steps"].tolist() == [100, 101, 102, 103]
+    assert batch.non_tensor_batch["max_global_steps"].tolist() == [200, 201, 202, 203]
+    assert batch.batch["hpt_is_sft"].tolist() == [False] * 4
+    assert batch.batch["hpt_seq_weight"].tolist() == pytest.approx([0.25] * 4)
+    assert batch.batch["hpt_loss_denominator"].tolist() == pytest.approx([1.0] * 4)
 
 
 @pytest.mark.asyncio

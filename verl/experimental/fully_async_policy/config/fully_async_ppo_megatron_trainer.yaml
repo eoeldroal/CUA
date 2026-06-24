@@ -71,6 +71,11 @@ async_hpt:
   # Missing tau* falls back to the generated RL group with explicit logging/metrics.
   fail_on_missing_tau: False
 
+  # HPT-only rollout scheduler that releases trajectory-attempt slots before
+  # the full prompt group is ready. Disabled by default.
+  trajectory_scheduler:
+    enabled: False
+
 # Rollout config
 rollout:
 

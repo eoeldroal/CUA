@@ -71,6 +71,9 @@ class _FakeHptGate:
     def route_rollout_sample(self, *args, **kwargs):
         self.calls.append((args, kwargs))
 
+    def statistics(self):
+        return {"hpt/num_sft_routed": 0, "hpt/num_rl_routed": len(self.calls), "hpt/missing_tau_count": 0}
+
 
 class _FakeRolloutManager:
     def __init__(self, server_count: int):
@@ -173,6 +176,39 @@ def _generated_batch_with_infra_abort() -> DataProto:
                 ],
                 dtype=object,
             ),
+        },
+    )
+
+
+def _generated_attempt_batch(rollout_index: int) -> DataProto:
+    batch = TensorDict(
+        {
+            "prompts": torch.full((1, 4), rollout_index + 1, dtype=torch.long),
+            "responses": torch.full((1, 8), rollout_index + 11, dtype=torch.long),
+            "response_mask": torch.ones(1, 8, dtype=torch.long),
+            "input_ids": torch.full((1, 12), rollout_index + 21, dtype=torch.long),
+            "attention_mask": torch.ones(1, 12, dtype=torch.long),
+            "position_ids": torch.arange(12, dtype=torch.long).unsqueeze(0),
+            "rollout_log_probs": torch.zeros(1, 8, dtype=torch.float32),
+            "rm_scores": torch.full((1, 8), float(rollout_index), dtype=torch.float32),
+        },
+        batch_size=1,
+    )
+    return DataProto(
+        batch=batch,
+        non_tensor_batch={
+            "uid": np.array([f"attempt-{rollout_index}"], dtype=object),
+            "hpt_rollout_index": np.array([rollout_index], dtype=object),
+            "success": np.array([float(rollout_index)], dtype=object),
+        },
+        meta_info={
+            "metrics": [
+                {
+                    "generate_sequences": float(rollout_index + 1),
+                    "tool_calls": float(rollout_index) / 10.0,
+                    "num_preempted": 0,
+                }
+            ]
         },
     )
 
@@ -345,6 +381,81 @@ async def test_process_single_sample_streaming_drops_infra_aborted_hpt_group_bef
     assert rollouter.processed_sample_count == 1
     assert rollouter.total_generated_samples == 0
     assert rollouter.message_queue_client.samples == []
+
+
+@pytest.mark.asyncio
+async def test_queue_completed_legacy_sample_reports_nominal_trajectory_capacity_without_scheduler_attr():
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.message_queue_client = _FakeMessageQueueClient()
+    rollouter.hpt_rollout_gate = None
+    rollouter.config = OmegaConf.create({"actor_rollout_ref": {"rollout": {"n": 2}}})
+    rollouter.max_completed_samples = 4
+    rollouter.completed_samples = 0
+    rollouter.staleness_samples = 0
+    rollouter.active_tasks = set()
+    rollouter.pending_queue = asyncio.Queue()
+    rollouter.max_required_samples = 4
+    rollouter.required_samples = 1
+    rollouter.staleness_threshold = 1.0
+    rollouter.max_queue_size = 4
+    rollouter.max_concurrent_samples = 5
+    rollouter.total_generated_samples = 0
+    rollouter.dropped_stale_samples = 0
+    rollouter.timeout_dropped_samples = 0
+    rollouter.processed_sample_count = 0
+    rollouter.lock = asyncio.Lock()
+    sample = RolloutSample(
+        full_batch=SimpleNamespace(non_tensor_batch={"task_id": ["task-legacy"], "index": [1]}),
+        sample_id="sample_legacy",
+        epoch=0,
+        rollout_status={},
+    )
+
+    await rollouter._queue_completed_rollout_sample(
+        sample,
+        source_batch=sample.full_batch,
+        generated_batch=_generated_attempt_batch(0),
+        group_uid="uid_sample_legacy",
+    )
+
+    assert len(rollouter.message_queue_client.samples) == 1
+    assert sample.rollout_status["static/max_concurrent_trajectories"] == 10
+    assert rollouter.total_generated_samples == 1
+    assert rollouter.processed_sample_count == 1
+
+
+@pytest.mark.asyncio
+async def test_fit_propagates_streaming_generation_exception(monkeypatch):
+    def create_task_without_callback(coro, name: str, task_set: set | None = None):
+        task = asyncio.create_task(coro, name=name)
+        if task_set is not None:
+            task_set.add(task)
+        return task
+
+    monkeypatch.setattr(
+        "verl.experimental.fully_async_policy.fully_async_rollouter.safe_create_task",
+        create_task_without_callback,
+    )
+    rollouter = object.__new__(_RollouterImpl)
+    rollouter.message_queue_client = _FakeMessageQueueClient()
+    rollouter.lock = asyncio.Lock()
+    rollouter.paused = False
+    rollouter._resume_event = asyncio.Event()
+
+    async def fail_streaming_generation():
+        async with rollouter.lock:
+            rollouter.running = False
+        raise RuntimeError("scheduler validation failed")
+
+    async def monitor_until_stopped():
+        while getattr(rollouter, "running", False):
+            await asyncio.sleep(0.001)
+
+    rollouter._streaming_generation_main = fail_streaming_generation
+    rollouter._async_monitor_loop = monitor_until_stopped
+
+    with pytest.raises(RuntimeError, match="scheduler validation failed"):
+        await rollouter.fit()
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,9 @@ from verl.experimental.reward_loop.reward_manager.naive import NaiveRewardManage
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 from verl.trainer.ppo.core_algos import AdvantageEstimator
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_WEBGYM_REWARD_FN_PATH = str(_REPO_ROOT / "WebOSWorld" / "webgym_rl" / "reward_fn_webgym_rl.py")
+
 
 @pytest.fixture(autouse=True)
 def _block_live_openai_client(monkeypatch):
@@ -479,7 +482,7 @@ def _build_runtime_reward_loop_config(*, num_workers: int, rollout_n: int, val_n
                     "module": {"path": None, "name": "custom_reward_manager"},
                 },
                 "custom_reward_function": {
-                    "path": "/home/sogang_nlpy/verl/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py",
+                    "path": _WEBGYM_REWARD_FN_PATH,
                     "name": "compute_score_webgym_rl",
                     "reward_kwargs": {
                         "format_reward_alpha": 0.0,
@@ -1335,7 +1338,7 @@ def test_reward_loop_manager_skips_group_level_judge_when_training_group_is_inco
     manager.reward_model_manager = None
     manager.reward_loop_workers = [_RewardBatchWorkerHandle(_fake_compute_score_batch)]
     compare_input_validator = reward_loop_module.load_extern_object(
-        module_path="/home/sogang_nlpy/verl/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py",
+        module_path=_WEBGYM_REWARD_FN_PATH,
         object_name="validate_zero_group_compare_extra_infos",
     )
 
@@ -1790,7 +1793,7 @@ def test_reward_loop_manager_skips_group_level_judge_without_judge_standard(monk
     manager.reward_model_manager = None
     manager.reward_loop_workers = [_RewardBatchWorkerHandle(_fake_compute_score_batch)]
     compare_input_validator = reward_loop_module.load_extern_object(
-        module_path="/home/sogang_nlpy/verl/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py",
+        module_path=_WEBGYM_REWARD_FN_PATH,
         object_name="validate_zero_group_compare_extra_infos",
     )
 
@@ -1854,7 +1857,7 @@ def test_reward_loop_manager_skips_group_level_judge_with_invalid_compare_input(
                 "reward_model": {"enable": False, "enable_resource_pool": False},
                 "reward_manager": {"name": "naive"},
                 "custom_reward_function": {
-                    "path": "/home/sogang_nlpy/verl/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py",
+                    "path": _WEBGYM_REWARD_FN_PATH,
                     "reward_kwargs": {
                         "llm_judge_enable": True,
                         "llm_judge_only_zerogroup": True,
@@ -1867,7 +1870,7 @@ def test_reward_loop_manager_skips_group_level_judge_with_invalid_compare_input(
     manager.reward_model_manager = None
     manager.reward_loop_workers = [_RewardBatchWorkerHandle(_fake_compute_score_batch)]
     compare_input_validator = reward_loop_module.load_extern_object(
-        module_path="/home/sogang_nlpy/verl/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py",
+        module_path=_WEBGYM_REWARD_FN_PATH,
         object_name="validate_zero_group_compare_extra_infos",
     )
 

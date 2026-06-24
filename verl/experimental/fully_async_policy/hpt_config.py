@@ -9,6 +9,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 SUPPORTED_HPT_BASE_POLICY_LOSS_MODES = frozenset({"vanilla"})
 
 
+class AsyncHptTrajectorySchedulerConfig(BaseModel):
+    """HPT-only trajectory-attempt scheduler gate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+
+
 class AsyncHptConfig(BaseModel):
     """Validated in-process view of the async HPT config block."""
 
@@ -26,6 +34,9 @@ class AsyncHptConfig(BaseModel):
     success_threshold: float = 0.0
     k_max: int | None = Field(default=None, ge=0)
     fail_on_missing_tau: bool = False
+    trajectory_scheduler: AsyncHptTrajectorySchedulerConfig = Field(
+        default_factory=AsyncHptTrajectorySchedulerConfig
+    )
 
     @field_validator("tau_dataset_path")
     @classmethod
@@ -61,6 +72,8 @@ def validate_async_hpt_config(config: DictConfig) -> AsyncHptConfig:
     """
 
     hpt_config = _load_async_hpt_config(config)
+    if hpt_config.trajectory_scheduler.enabled and not hpt_config.enabled:
+        raise ValueError("async_hpt.trajectory_scheduler.enabled requires async_hpt.enabled=true")
     if not hpt_config.enabled:
         return hpt_config
 
@@ -101,6 +114,25 @@ def validate_async_hpt_config(config: DictConfig) -> AsyncHptConfig:
             "async_hpt.enabled=true requires actor_rollout_ref.rollout.calculate_log_probs=True "
             "so RL rows can use rollout logprobs as the old policy anchor"
         )
+
+    if hpt_config.trajectory_scheduler.enabled:
+        rollout_mode = OmegaConf.select(config, "actor_rollout_ref.rollout.mode", default=None)
+        if rollout_mode != "async":
+            raise ValueError(
+                "async_hpt.trajectory_scheduler.enabled requires "
+                f"actor_rollout_ref.rollout.mode=async; got {rollout_mode!r}"
+            )
+        rollout_n = int(OmegaConf.select(config, "actor_rollout_ref.rollout.n", default=0))
+        if rollout_n <= 1:
+            raise ValueError(
+                "async_hpt.trajectory_scheduler.enabled requires actor_rollout_ref.rollout.n > 1; "
+                f"got {rollout_n}"
+            )
+        partial_rollout = OmegaConf.select(config, "async_training.partial_rollout", default=False)
+        if partial_rollout is not False:
+            raise ValueError(
+                "async_hpt.trajectory_scheduler.enabled requires async_training.partial_rollout=False"
+            )
 
     rollout_correction = OmegaConf.select(config, "algorithm.rollout_correction", default=None)
     if rollout_correction is not None:

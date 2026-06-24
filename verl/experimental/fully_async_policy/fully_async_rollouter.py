@@ -25,6 +25,7 @@ import httpx
 import numpy as np
 import ray
 import torch
+from omegaconf import OmegaConf
 
 from verl.experimental.agent_loop.agent_loop import DeferredAgentLoopOutputs
 from verl.experimental.agent_loop.web_osgym_protocol import WebOsGymRemoteError
@@ -34,7 +35,16 @@ from verl.experimental.fully_async_policy.detach_utils import (
     prepare_single_generation_data,
     safe_create_task,
 )
-from verl.experimental.fully_async_policy.hpt_gate import assign_training_group_uid, build_hpt_rollout_gate
+from verl.experimental.fully_async_policy.hpt_gate import (
+    assign_training_group_uid,
+    build_hpt_rollout_gate,
+    extract_prompt_uid_from_generation_batch,
+)
+from verl.experimental.fully_async_policy.hpt_rollout_accumulator import (
+    FailedHptPromptGroup,
+    HptPromptGroupAccumulator,
+    HptTrajectoryAttemptResult,
+)
 from verl.experimental.fully_async_policy.message_queue import MessageQueueClient
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 from verl.single_controller.ray import RayWorkerGroup
@@ -309,6 +319,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self.max_required_samples = None
         self.max_completed_samples = None
         self.max_concurrent_samples = None
+        self.max_concurrent_trajectory_attempts = None
         # queue size
         self.max_queue_size = None
 
@@ -341,6 +352,10 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         self.validate_executor = ThreadPoolExecutor(max_workers=cpu_cores)
         self.validate_task = None
         self.hpt_rollout_gate = build_hpt_rollout_gate(config)
+        rollout_n = int(self.config.actor_rollout_ref.rollout.n)
+        self.hpt_rollout_accumulator = HptPromptGroupAccumulator(rollout_n=rollout_n)
+        self.hpt_scheduler_groups: dict[str, dict[str, Any]] = {}
+        self.hpt_closed_group_uids: set[str] = set()
 
     def _init_async_objects(self):
         # Initialize asyncio synchronization primitives.
@@ -391,6 +406,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
             self.max_queue_size = self.max_completed_samples
             rollout_n = int(self.config.actor_rollout_ref.rollout.n)
+            self.max_concurrent_trajectory_attempts = self.max_concurrent_samples * rollout_n
 
             print(
                 f"[FullyAsyncRollouter] required_samples : {self.required_samples} "
@@ -400,7 +416,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 f"total_train_steps: {self.total_train_steps} "
                 f"total_rollout_steps: {self.total_rollout_steps} "
                 f"max_concurrent_samples: {self.max_concurrent_samples} "
-                f"max_concurrent_trajectories: {self.max_concurrent_samples * rollout_n} "
+                f"max_concurrent_trajectories: {self.max_concurrent_trajectory_attempts} "
             )
 
     def get_rollout_wg(self):
@@ -702,8 +718,12 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 break
 
             # Check whether the number of concurrent tasks exceeds the limit
-            while len(self.active_tasks) >= self.max_concurrent_samples:
+            while len(self.active_tasks) >= self._active_task_limit():
                 await self._wait_for_one_active_task()
+
+            if self._hpt_trajectory_scheduler_enabled():
+                await self._submit_hpt_trajectory_attempts(rollout_sample)
+                continue
 
             # Submit single sample processing
             if self.paused:
@@ -725,6 +745,178 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
         for task in done_tasks:
             await task
 
+    def _hpt_trajectory_scheduler_enabled(self) -> bool:
+        config = getattr(self, "config", None)
+        if config is None:
+            return False
+        return bool(
+            getattr(self, "hpt_rollout_gate", None) is not None
+            and OmegaConf.select(config, "async_hpt.trajectory_scheduler.enabled", default=False)
+        )
+
+    def _active_task_limit(self) -> int:
+        if self._hpt_trajectory_scheduler_enabled():
+            return int(self.max_concurrent_trajectory_attempts)
+        return int(self.max_concurrent_samples)
+
+    async def _submit_hpt_trajectory_attempts(self, rollout_sample: RolloutSample) -> None:
+        source_batch = rollout_sample.full_batch
+        rollout_n = int(self.config.actor_rollout_ref.rollout.n)
+        if len(source_batch) != rollout_n:
+            raise ValueError(
+                "HPT trajectory scheduler expects one RolloutSample to contain exactly rollout.n rows; "
+                f"sample_id={rollout_sample.sample_id!r} len={len(source_batch)} rollout_n={rollout_n}"
+            )
+
+        prompt_uid = extract_prompt_uid_from_generation_batch(source_batch)
+        group_uid = f"uid_{rollout_sample.sample_id}"
+        async with self.lock:
+            if group_uid in self.hpt_scheduler_groups:
+                raise ValueError(f"Duplicate HPT scheduler group_uid={group_uid!r}")
+            self.hpt_scheduler_groups[group_uid] = {
+                "rollout_sample": rollout_sample,
+                "source_batch": source_batch,
+                "prompt_uid": prompt_uid,
+            }
+
+        for rollout_index in range(rollout_n):
+            while len(self.active_tasks) >= self._active_task_limit():
+                await self._wait_for_one_active_task()
+
+            if self.paused:
+                await self._resume_event.wait()
+
+            attempt_batch = source_batch[[rollout_index]]
+            attempt_batch.non_tensor_batch["hpt_rollout_index"] = np.array([rollout_index], dtype=object)
+            async with self.lock:
+                safe_create_task(
+                    self._process_hpt_trajectory_attempt_streaming(
+                        rollout_sample=rollout_sample,
+                        group_uid=group_uid,
+                        prompt_uid=prompt_uid,
+                        rollout_index=rollout_index,
+                        attempt_batch=attempt_batch,
+                    ),
+                    name=f"{rollout_sample.sample_id}/attempt_{rollout_index}",
+                    task_set=self.active_tasks,
+                )
+
+    async def _process_hpt_trajectory_attempt_streaming(
+        self,
+        *,
+        rollout_sample: RolloutSample,
+        group_uid: str,
+        prompt_uid: str,
+        rollout_index: int,
+        attempt_batch,
+    ) -> None:
+        del rollout_sample
+        try:
+            ret = await self.async_rollout_manager.generate_sequences_single(attempt_batch)
+        except Exception as exc:
+            timeout_exc = _unwrap_read_timeout_failure(exc)
+            if timeout_exc is not None:
+                result = HptTrajectoryAttemptResult(
+                    group_uid=group_uid,
+                    prompt_uid=prompt_uid,
+                    rollout_index=rollout_index,
+                    payload=None,
+                    failed=True,
+                    failure_reason="read_timeout",
+                )
+                await self._record_hpt_trajectory_attempt_result(result)
+                return
+            web_osgym_context = _unwrap_web_osgym_infra_failure(exc)
+            if web_osgym_context is not None:
+                result = HptTrajectoryAttemptResult(
+                    group_uid=group_uid,
+                    prompt_uid=prompt_uid,
+                    rollout_index=rollout_index,
+                    payload=None,
+                    failed=True,
+                    failure_reason="web_osgym_infra_failure",
+                )
+                await self._record_hpt_trajectory_attempt_result(result)
+                return
+            raise
+
+        if _has_infra_abort_marker(ret):
+            result = HptTrajectoryAttemptResult(
+                group_uid=group_uid,
+                prompt_uid=prompt_uid,
+                rollout_index=rollout_index,
+                payload=None,
+                failed=True,
+                failure_reason="infra_abort",
+            )
+        else:
+            result = HptTrajectoryAttemptResult(
+                group_uid=group_uid,
+                prompt_uid=prompt_uid,
+                rollout_index=rollout_index,
+                payload=ret,
+            )
+        await self._record_hpt_trajectory_attempt_result(result)
+
+    async def _record_hpt_trajectory_attempt_result(self, result: HptTrajectoryAttemptResult) -> None:
+        ready_groups = []
+        failed_groups = []
+        states: dict[str, dict[str, Any]] = {}
+        async with self.lock:
+            if result.group_uid in self.hpt_closed_group_uids:
+                return
+
+            self.hpt_rollout_accumulator.add(result)
+            failed_groups = self.hpt_rollout_accumulator.pop_failed()
+            ready_groups = self.hpt_rollout_accumulator.pop_ready()
+
+            for group in [*failed_groups, *ready_groups]:
+                self.hpt_closed_group_uids.add(group.group_uid)
+                state = self.hpt_scheduler_groups.pop(group.group_uid, None)
+                if state is not None:
+                    states[group.group_uid] = state
+
+        for failed_group in failed_groups:
+            state = states.get(failed_group.group_uid)
+            if state is not None:
+                self._drop_failed_hpt_scheduler_group(failed_group, state)
+
+        for completed_group in ready_groups:
+            state = states.get(completed_group.group_uid)
+            if state is not None:
+                await self._queue_completed_rollout_sample(
+                    state["rollout_sample"],
+                    source_batch=state["source_batch"],
+                    generated_batch=completed_group.payload,
+                    group_uid=completed_group.group_uid,
+                )
+
+    def _drop_failed_hpt_scheduler_group(
+        self,
+        failed_group: FailedHptPromptGroup,
+        state: dict[str, Any],
+    ) -> None:
+        rollout_sample = state["rollout_sample"]
+        if failed_group.failure_reason in {"read_timeout", "web_osgym_infra_failure"}:
+            self.timeout_dropped_samples += 1
+        self.processed_sample_count += 1
+        log_context = _extract_rollout_sample_log_context(rollout_sample)
+        log_context.update(
+            {
+                "prompt_uid": failed_group.prompt_uid,
+                "group_uid": failed_group.group_uid,
+                "failure_reason": failed_group.failure_reason,
+                "completed_attempts": failed_group.completed_attempts,
+            }
+        )
+        context_suffix = " ".join(f"{key}={value!r}" for key, value in log_context.items() if value is not None)
+        if context_suffix:
+            context_suffix = f" {context_suffix}"
+        print(
+            "[FullyAsyncRollouter] Dropped HPT trajectory-scheduler group "
+            f"sample_id={rollout_sample.sample_id!r}{context_suffix} before HPT gate and queue put"
+        )
+
     async def _reserve_completed_sample_slot(self) -> bool:
         async with self.lock:
             if self.completed_samples >= self.max_completed_samples:
@@ -732,6 +924,47 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             self.completed_samples += 1
             self.staleness_samples = self.completed_samples
             return True
+
+    async def _queue_completed_rollout_sample(
+        self,
+        rollout_sample: RolloutSample,
+        *,
+        source_batch,
+        generated_batch,
+        group_uid: str,
+    ) -> None:
+        if not await self._reserve_completed_sample_slot():
+            self.dropped_stale_samples += 1
+            self.processed_sample_count += 1
+            log_context = _extract_rollout_sample_log_context(rollout_sample)
+            context_suffix = " ".join(f"{key}={value!r}" for key, value in log_context.items() if value is not None)
+            if context_suffix:
+                context_suffix = f" {context_suffix}"
+            print(
+                "[FullyAsyncRollouter] Dropped over-budget completed sample group "
+                f"sample_id={rollout_sample.sample_id!r}{context_suffix} before HPT gate and queue put"
+            )
+            return
+        if self.hpt_rollout_gate is not None:
+            self.hpt_rollout_gate.route_rollout_sample(
+                rollout_sample,
+                source_batch=source_batch,
+                generated_batch=generated_batch,
+                group_uid=group_uid,
+            )
+        else:
+            rollout_sample.full_batch = generated_batch
+            assign_training_group_uid(rollout_sample.full_batch, group_uid)
+        rollout_sample.rollout_status = await self.get_statistics()
+
+        success = await self.message_queue_client.put_sample(
+            sample=ray.cloudpickle.dumps(rollout_sample),
+        )
+        if success:
+            self.total_generated_samples += 1
+        else:
+            self.dropped_stale_samples += 1
+        self.processed_sample_count += 1
 
     async def _process_single_sample_streaming(self, rollout_sample: RolloutSample):
         """Process a single sample streamingly"""
@@ -780,39 +1013,13 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 f"sample_id={rollout_sample.sample_id!r}{context_suffix} before HPT gate and queue put"
             )
             return
-        if not await self._reserve_completed_sample_slot():
-            self.dropped_stale_samples += 1
-            self.processed_sample_count += 1
-            log_context = _extract_rollout_sample_log_context(rollout_sample)
-            context_suffix = " ".join(f"{key}={value!r}" for key, value in log_context.items() if value is not None)
-            if context_suffix:
-                context_suffix = f" {context_suffix}"
-            print(
-                "[FullyAsyncRollouter] Dropped over-budget completed sample group "
-                f"sample_id={rollout_sample.sample_id!r}{context_suffix} before HPT gate and queue put"
-            )
-            return
         group_uid = f"uid_{rollout_sample.sample_id}"
-        if self.hpt_rollout_gate is not None:
-            self.hpt_rollout_gate.route_rollout_sample(
-                rollout_sample,
-                source_batch=source_batch,
-                generated_batch=ret,
-                group_uid=group_uid,
-            )
-        else:
-            rollout_sample.full_batch = ret
-            assign_training_group_uid(rollout_sample.full_batch, group_uid)
-        rollout_sample.rollout_status = await self.get_statistics()
-
-        success = await self.message_queue_client.put_sample(
-            sample=ray.cloudpickle.dumps(rollout_sample),
+        await self._queue_completed_rollout_sample(
+            rollout_sample,
+            source_batch=source_batch,
+            generated_batch=ret,
+            group_uid=group_uid,
         )
-        if success:
-            self.total_generated_samples += 1
-        else:
-            self.dropped_stale_samples += 1
-        self.processed_sample_count += 1
 
     async def _streaming_generation_main(self):
         """The main entry method for stream processing"""
@@ -896,9 +1103,13 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
 
         try:
             # Run build and monitoring tasks concurrently
-            await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
+            results = await asyncio.gather(generation_task, monitor_task, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                    raise result
         except Exception as e:
             print(f"[FullyAsyncRollouter] Asynchronous task execution error: {e}")
+            raise
         finally:
             if not generation_task.done():
                 generation_task.cancel()
@@ -961,16 +1172,51 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
                 )
             return True
 
+        if self._hpt_trajectory_scheduler_enabled():
+            completed_attempt_storage = self.hpt_rollout_accumulator.completed_attempt_storage_count(
+                queue_size=queue_size
+            )
+            max_completed_attempt_storage = self.max_completed_samples * int(
+                self.config.actor_rollout_ref.rollout.n
+            )
+            if completed_attempt_storage >= max_completed_attempt_storage:
+                if not self.paused:
+                    print(
+                        "[FullyAsyncRollouter][ShouldPause] "
+                        "due to HPT completed attempt storage "
+                        f"{completed_attempt_storage} >= {max_completed_attempt_storage}"
+                    )
+                return True
+
         return False
 
     async def get_statistics(self) -> dict:
         queue_stats = await self.message_queue_client.get_statistics()
+        max_concurrent_trajectories = getattr(self, "max_concurrent_trajectory_attempts", None)
+        if max_concurrent_trajectories is None:
+            rollout_n = int(OmegaConf.select(self.config, "actor_rollout_ref.rollout.n", default=1))
+            max_concurrent_trajectories = int(self.max_concurrent_samples) * rollout_n
 
         stats = {
             # monitor stats
             "monitor/active_tasks_size": len(self.active_tasks),
             "monitor/queue/pending_queue_size": self.pending_queue.qsize(),
             "monitor/queue/mq_queue_size": queue_stats["queue_size"],
+            "monitor/hpt/open_prompt_groups": (
+                self.hpt_rollout_accumulator.open_group_count()
+                if self._hpt_trajectory_scheduler_enabled()
+                else 0
+            ),
+            "monitor/hpt/stranded_completed_attempts": (
+                self.hpt_rollout_accumulator.stranded_count()
+                if self._hpt_trajectory_scheduler_enabled()
+                else 0
+            ),
+            "monitor/hpt/completed_attempt_storage": (
+                self.hpt_rollout_accumulator.completed_attempt_storage_count(queue_size=queue_stats["queue_size"])
+                if self._hpt_trajectory_scheduler_enabled()
+                else 0
+            ),
             # counting stats
             "count/total_generated_samples": self.total_generated_samples,
             "count/completed_samples": self.completed_samples,
@@ -984,8 +1230,7 @@ class FullyAsyncRollouter(SeparateRayPPOTrainer):
             "static/staleness_threshold": self.staleness_threshold,
             "static/max_queue_size": self.max_queue_size,
             "static/max_concurrent_samples": self.max_concurrent_samples,
-            "static/max_concurrent_trajectories": self.max_concurrent_samples
-            * int(self.config.actor_rollout_ref.rollout.n),
+            "static/max_concurrent_trajectories": max_concurrent_trajectories,
         }
         if self.hpt_rollout_gate is not None:
             stats.update(self.hpt_rollout_gate.statistics())
