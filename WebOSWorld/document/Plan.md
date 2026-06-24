@@ -1931,3 +1931,102 @@ prompt-group active slot 12개
 즉 screenshot sleep은 **amplifier**이고, 현재 더 직접적인 병목은 **trajectory-level 독립 generation 공급이 부족한 상태에서 장문 generation이 한 replica를 오래 붙잡는 구조**입니다.
 
 45. 2026-06-20 기준으로 fully async inflight cap 설정은 정리되었습니다. `actor_rollout_ref.rollout.agent.max_concurrent_samples_per_gpu` legacy fallback은 제거했고, inflight source of truth는 `async_training.max_inflight_prompt_groups` 하나만 남겼습니다. 따라서 현재 cap 단위는 prompt-group 전역 상한으로만 해석합니다. `max_completed_prompt_groups`는 completed backlog cap으로 계속 별도 유지합니다. 과거 문서/로그에 나오는 `max_concurrent_samples_per_gpu` 설명은 역사적 상태로 읽어야 합니다.
+
+46. 2026-06-23 next `hpt_tool_veomni` profile update: the active HPT launcher for the next run now uses `actor_rollout_ref.rollout.n=6`, `actor_rollout_ref.rollout.val_kwargs.n=6`, and `max_user_turns/max_assistant_turns=36/36`. This is a launcher/profile change only; the currently running no-tau run was not stopped or restarted. The intent is to reduce prompt-group barrier cost and long-horizon budget pressure while keeping enough per-prompt samples for GRPO/HPT group statistics.
+
+47. 2026-06-24 `hpt_tool_veomni` 457-row/444-tau run failure triage: the latest failure was an infra/runtime trajectory failure, not a Tau* schema failure and not a PR451 harness mismatch. The stopped run used `/NHNHOME/OSWorld/data/webgym_hpt_tau_pr451_457_rows_444_tau/train.parquet`, reached `global_step_11`, and then the rollouter terminated because one trajectory failed during final Web/OSGym reward collection.
+
+The problematic sample was:
+
+```text
+task_id   = spreadsheet_create_demographic_proportion_summary_tables_3_5
+index     = index_343
+session   = 1807972803
+dump path = /NHNHOME/OSWorld/logs/rollout_data/qwen35_webgym_fully_async_hpt_tool_veomni_20260624_051202/step_287/spreadsheet_create_demographic_proportion_summary_tables_3_5___index_343___1807972803/
+```
+
+The important timing is two-stage:
+
+```text
+turn 7:
+  model produced a very large TYPING payload after a length-stop response
+  text_len ~= 15771
+  Web/OSGym action path began returning instance.execute timeout / RETRYABLE errors
+
+turn 8..21:
+  the trajectory kept receiving retryable environment errors instead of fresh observations
+
+turn 22:
+  trajectory terminated with system_stop
+  _finalize_with_web_osgym_reward() requested final reward
+  reward observe timed out after retries
+  WebOsGymRemoteError(op=reward, error_type=TIMEOUT, message="Deadline exceeded in observe") propagated
+```
+
+Therefore the exact fatal boundary was not "the model received reward 0". It was "the environment could not produce a reward at all". In the dump this is `reward_score=null` / `has_reward=false`, not a valid `reward_score=0.0`. This distinction matters for training correctness:
+
+```text
+valid env reward 0.0:
+  keep it
+  it is a legitimate RL signal
+
+infra failure with missing reward:
+  drop before trainer queue
+  it is not a legitimate trajectory sample
+```
+
+The sample had not entered the trainer message queue when it failed. It was still inside `FullyAsyncRollouter._process_single_sample_streaming()` while awaiting `generate_sequences_single()`. So the right correction point is before `HptRolloutGate`, before `MessageQueue.put_sample()`, and before the trainer can consume the sample.
+
+This matches the existing design. The rollouter already dropped `httpx.ReadTimeout` sample groups before queue put, and it already dropped explicit `infra_abort` outputs before HPT gate / queue put. The missing case was Web/OSGym infra exceptions, especially reward-timeout errors that Ray may wrap as `Failed to deserialize exception`.
+
+Applied narrow patch:
+
+- `/NHNHOME/OSWorld/verl/experimental/fully_async_policy/fully_async_rollouter.py`
+  - classify direct `WebOsGymRemoteError` with droppable infra error types such as `TIMEOUT`, `RETRYABLE`, `UPSTREAM`, and `gateway_busy`;
+  - classify `as_instanceof_cause()` wrapped Web/OSGym errors;
+  - classify Ray string-wrapped errors containing `Web/OSGym ... failed`, `error_type=TIMEOUT`, or deadline/upstream timeout markers;
+  - increment `timeout_dropped_samples` and `processed_sample_count`;
+  - log sample context plus Web/OSGym failure context;
+  - return before HPT gate and queue put;
+  - continue to re-raise non-infra exceptions.
+
+- `/NHNHOME/OSWorld/tests/experimental/fully_async_policy/test_fully_async_rollouter_on_cpu.py`
+  - regression test for direct Web/OSGym reward `TIMEOUT`;
+  - regression test for wrapped Web/OSGym reward `TIMEOUT`;
+  - regression test for Ray string-wrapped Web/OSGym reward `TIMEOUT`;
+  - existing timeout, infra-abort, over-budget, and non-timeout behavior remains covered.
+
+Verification:
+
+```bash
+cd /NHNHOME/OSWorld
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_fully_async_rollouter_on_cpu.py -q
+```
+
+Result:
+
+```text
+12 passed
+```
+
+Current policy after this patch:
+
+```text
+normal model failure / wrong action / env reward 0:
+  train on it
+
+missing reward caused by Web/OSGym infra timeout:
+  drop before queue
+
+Ray-wrapped Web/OSGym reward timeout:
+  drop before queue
+
+non-infra programming/config/schema exception:
+  still fail fast
+```
+
+This is intentionally a local robustness patch, not a change to the HPT objective. If many samples are dropped by this path, that should be treated as a SurfGym/runtime stability problem or trajectory payload pathology, not as a reason to feed broken `reward_score=null` samples to the trainer. A cleaner later improvement is to mark repeated Web/OSGym `RETRYABLE` action failures as `infra_abort` inside the agent loop earlier, so the trajectory stops wasting turns and does not request final reward on a poisoned session. That is a second-stage cleanup; the immediate correctness issue is already handled at the rollouter queue boundary.
+
+48. 2026-06-24 HPT rollout scheduling / utilization plan moved to
+`/NHNHOME/OSWorld/WebOSWorld/document/Util_improvement.md`. The key correction is that trajectory execution is already async inside `AgentLoopWorker`; the remaining target is to move only the rollouter-internal completion/slot-release boundary from prompt group to trajectory attempt while keeping HPT/GRPO/trainer prompt-level contracts unchanged.

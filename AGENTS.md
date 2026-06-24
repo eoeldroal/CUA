@@ -81,6 +81,13 @@ Review comments from agent bots (e.g., gemini-code-assist) can be outdated or wr
   branch, treat it as compromised: revoke it first, then clean the repository
   history before pushing again.
 
+### WebOSWorld / WebOSGym Constraints
+
+- Do not enable or recommend the existing WebOSGym prompt/image windowing path
+  (`web_osgym_window_enable=True`) for HPT/WebOSGym training; it is known to
+  have correctness issues. Use explicit episode, response, scheduling, or
+  environment-level controls instead.
+
 ---
 
 ## Domain-Specific Guides

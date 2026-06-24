@@ -1089,6 +1089,218 @@ multimodal + tool call:
   reasoning_content present = true
 ```
 
+Verified updated-harness qwen3.7-plus Tau* smoke on 2026-06-23:
+
+```text
+purpose:
+  remove sampling ambiguity by sampling only from the existing accepted 457-row
+  Tau* HPT dataset, then recollect under the current computer_use harness.
+
+source dataset:
+  /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457/train.parquet
+  rows = 457
+
+sample parquet:
+  /NHNHOME/OSWorld/.tmp/tau_smoke_457_sample4_qwen37plus_20260623_2/sample4_from_hpt_tau_457.parquet
+
+output root:
+  /NHNHOME/OSWorld/data/webgym_tau_assets/tau_smoke_457_sample4_qwen37plus_20260623_2
+
+accepted preflight parquet:
+  /NHNHOME/OSWorld/.tmp/tau_smoke_457_sample4_qwen37plus_20260623_2/accepted3_for_hpt.parquet
+```
+
+Command shape used for this smoke:
+
+```bash
+cd /NHNHOME/OSWorld
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python \
+  -m WebOSWorld.tau.bulk_collect \
+  --provider dashscope \
+  --base-url https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1 \
+  --model qwen3.7-plus \
+  --rl-parquet /NHNHOME/OSWorld/.tmp/tau_smoke_457_sample4_qwen37plus_20260623_2/sample4_from_hpt_tau_457.parquet \
+  --task-file /NHNHOME/OSWorld/surfgym/packages/surfgym-task/src/surfgym_task/data/spreadsheet/out/augmented.jsonl \
+  --output-dir /NHNHOME/OSWorld/data/webgym_tau_assets/tau_smoke_457_sample4_qwen37plus_20260623_2 \
+  --parallelism 4 \
+  --max-turns 36 \
+  --max-tokens 8192 \
+  --temperature 0.6 \
+  --top-p 0.95 \
+  --teacher-timeout 3600 \
+  --teacher-guidance-id spreadsheet_retry_precision_v2 \
+  --force-regenerate-all
+```
+
+Do not omit `--base-url` or `--model` for qwen3.7-plus collection. The DashScope provider defaults in `WebOSWorld/tau/teacher_client.py` still point to the older workspace `qwen3.7-max-2026-06-08` endpoint/model pair; current collection must use the token-plan endpoint plus explicit `qwen3.7-plus` override.
+
+Sampled tasks:
+
+```text
+spreadsheet_clean_book_titles_title_case_1_3
+spreadsheet_recognize_pass_fail_held_10_11
+spreadsheet_calculate_monthly_total_sales_1_2
+spreadsheet_calculate_revenue_and_summarize_3_6
+```
+
+Result:
+
+```text
+total = 4
+succeeded = 3
+failed = 1
+skipped = 0
+```
+
+Strict accepted rows:
+
+```text
+spreadsheet_clean_book_titles_title_case_1_3:
+  reward = 1.0
+  terminated = true
+  termination_reason = model_done
+
+spreadsheet_recognize_pass_fail_held_10_11:
+  reward = 1.0
+  terminated = true
+  termination_reason = model_done
+
+spreadsheet_calculate_revenue_and_summarize_3_6:
+  reward = 1.0
+  terminated = true
+  termination_reason = model_done
+```
+
+Rejected row:
+
+```text
+spreadsheet_calculate_monthly_total_sales_1_2:
+  failed with ValueError
+  reason = computer_use.action got key_down
+```
+
+This rejected row should not be repaired by hand. `key_down` is not in the active A100-style `computer_use.action` enum, so accepting it would weaken the harness contract. Recollect it or leave it missing.
+
+Training compatibility checks for the three accepted rows:
+
+```text
+HptSftPayload validation: pass
+assistant function namespace: computer_use only
+legacy function leakage: none for CLICK/MOVE_TO/TYPING/DONE
+Qwen3.5 tokenizer/processor adapter: pass
+HptBatchAssembler SFT materialization: pass
+response_mask supervised tokens: 1809, 975, 1917
+multi_modal_inputs: present
+final screenshots: inspected; match reward-1 spreadsheet state
+Surfgym health after run: ok
+```
+
+Materialized batch shape for each accepted row:
+
+```text
+prompts = (1, 3072)
+responses = (1, 51200)
+input_ids = (1, 54272)
+rm_scores = 1.0
+hpt_is_sft = true
+multi_modal_inputs keys include image_grid_thw, images_seqlens, pixel_values
+```
+
+Important caveat:
+
+```text
+The current HPT SFT adapter materializes Tau* without passing the active tool
+schema into the Qwen3.5 chat template. Therefore the actual adapter render has
+no <tools>...</tools> block, even though assistant targets still render as
+<function=computer_use> and no uppercase legacy tool functions leak.
+
+A separate probe that passes the active tool schema renders <tools> with
+computer_use correctly. Before a large final Tau* rebuild, consider injecting the
+active computer_use tool schema into HPT Tau* materialization so SFT prompt
+rendering is closer to rollout/benchmark prompt rendering.
+```
+
+Input/output harness parity issue identified on 2026-06-23:
+
+```text
+The remaining compatibility problem is not only the tool name. It has two
+separate layers that must be closed together before rebuilding final Tau*.
+
+1. Input prompt parity:
+   PR #451 qwen35vl benchmark prompts include a manual <tools> block containing
+   the computer_use schema and the XML tool-call instruction. Current HPT Tau*
+   materialization can render assistant targets as <function=computer_use>, but
+   the actual prompt render path does not pass the active tool schema into the
+   Qwen3.5 chat template, so the decoded SFT prompt can lack <tools>.
+
+2. Output channel parity:
+   PR #451 qwen35vl executes only response.choices[0].message.content. It does
+   not execute message.reasoning_content and does not execute native
+   message.tool_calls. Therefore a model response such as:
+
+     content = null
+     reasoning_content = "... <tool_call><function=computer_use>..."
+     tool_calls = null
+
+   contains a visible action for humans but is no-action for the PR #451
+   qwen35vl harness.
+
+The corrected Tau*/HPT contract should therefore be:
+
+  Tau* collection prompt:
+    use the same active computer_use schema and XML output instruction as the
+    PR #451 benchmark prompt. Prefer prompt parity over extra teacher-only
+    wording that could change the behavior distribution.
+
+  Raw collection record:
+    preserve the provider response and structured tool_calls for audit and
+    replay.
+
+  Trainable SFT message:
+    reasoning_content contains only reasoning.
+    content contains the executable XML:
+      <tool_call>
+      <function=computer_use>
+      ...
+      </function>
+      </tool_call>
+    training target should not rely on native tool_calls as the only carrier of
+    the action, because PR #451 qwen35vl does not execute that field.
+
+  HPT materialization:
+    pass the active computer_use tool schema into the Qwen3.5 render path so
+    decoded SFT prompts include <tools> with computer_use and no legacy
+    CLICK/MOVE_TO/TYPING/DONE function namespace.
+
+This is a representation/channel normalization, not a semantic repair. The
+environment-verified action and reward must remain unchanged; only the carrier
+used for training and benchmark execution should be made PR #451-native.
+```
+
+Required preflight before accepting a rebuilt Tau* shard:
+
+```text
+For sampled rows:
+  decoded prompt contains <tools>
+  decoded prompt contains function name computer_use
+  decoded prompt contains lowercase action enum
+  decoded prompt does not contain legacy function schemas such as CLICK or
+  MOVE_TO
+
+For every assistant target:
+  reasoning_content has no <tool_call>
+  content contains exactly one executable <tool_call> block when an action is
+  taken
+  content contains <function=computer_use>
+  native tool_calls may be kept in raw/audit data, but the trainable target must
+  be valid even if tool_calls is ignored
+
+For benchmark compatibility:
+  run the PR #451 qwen35vl parse_response logic against assistant.content and
+  verify that it yields the expected pyautogui/DONE/WAIT action.
+```
+
 Active failed-task retry run as of 2026-06-15 20:44:
 
 ```text
@@ -1437,6 +1649,98 @@ Data quality is still the main concern: many completed trajectories are `reward=
 
 Known data-quality issue from smoke: at least one SFT row produced `response_length/max=66990`, above current smoke `data.max_response_length=51200`. Accepted tau* should pass processor-based response length and image-budget preflight before longer HPT runs.
 
+PR #451-native Tau* smoke after canonicalization on 2026-06-23:
+
+```text
+code changes:
+  WebOSWorld/tau/runtime.py
+    added computer_use -> PR #451 XML canonicalization helpers.
+  WebOSWorld/tau/tau_collect.py
+  WebOSWorld/tau/advisor_collect.py
+    keep raw assistant/tool_calls for execution, but store trainable tau_messages
+    with assistant.content carrying executable <tool_call><function=computer_use>
+    XML and without relying on native tool_calls.
+    Current audit state: executed action payloads remain in trajectory.actions
+    and review.md, but the complete raw provider assistant response is not yet
+    stored as a separate sidecar artifact.
+  verl/experimental/fully_async_policy/hpt_assembler.py
+    loads active actor_rollout_ref.rollout.multi_turn.tool_config_path and passes
+    tool schemas into HptTauToAgentLoopOutputAdapter, so HPT SFT render can include
+    <tools> with computer_use.
+
+smoke command shape:
+  provider = dashscope
+  base_url = token-plan ap-southeast endpoint
+  model = qwen3.7-plus
+  source parquet =
+    .tmp/tau_smoke_457_sample4_qwen37plus_20260623_2/sample4_from_hpt_tau_457.parquet
+  output root =
+    data/webgym_tau_assets/tau_smoke_457_sample4_pr451_canonical_qwen37plus_20260623_114330
+  parallelism = 4
+  max_turns = 36
+  max_tokens = 8192
+  temperature = 0.6
+  top_p = 0.95
+
+runtime result:
+  succeeded = 4/4
+  strict accepted = 3/4
+
+strict accepted:
+  spreadsheet_clean_book_titles_title_case_1_3
+  spreadsheet_recognize_pass_fail_held_10_11
+  spreadsheet_calculate_revenue_and_summarize_3_6
+
+non-strict:
+  spreadsheet_calculate_monthly_total_sales_1_2
+    reward = 1.0
+    terminated = false
+    reason: filled monthly totals, then repeated pointer/chart attempts until
+    max_turns. Do not include this row in strict Tau* even though reward=1.0.
+
+HPT smoke parquet:
+  .tmp/tau_smoke_457_sample4_pr451_canonical_qwen37plus_20260623_114330/accepted3_for_hpt.parquet
+
+contract checks on the 4 trajectories:
+  content_tool_turns = assistant_turns for every trajectory
+  reasoning_tool_turns = 0
+  tool_calls_present_turns in trainable tau_messages = 0
+  PR #451-style content parser found action params for every assistant turn
+  HptSftPayload validation = pass for every trajectory
+
+open follow-up:
+  before a large final recollection, decide whether to add a raw provider
+  assistant sidecar for audit/replay. This is not required for PR #451-native
+  SFT training, but it would make future teacher/API-channel debugging cleaner.
+
+materialization checks on accepted3_for_hpt.parquet with Qwen3.5 processor:
+  prompt_has_tools = true
+  prompt_has_computer_use = true
+  prompt_has_legacy_CLICK_schema = false
+  all_content_has_tool_call = true
+  reasoning_has_tool_call = false
+  tool_calls_present = false
+  multi_modal_inputs present: image_grid_thw, images_seqlens, mm_token_type_ids,
+  pixel_values
+
+visual inspection:
+  title-case and pass/fail tasks visibly match the intended sheet state.
+  revenue task instruction was only "Calculate the correct revenue values in F5
+  and F6"; F5/F6 are filled and reward=1.0/model_done.
+  monthly total task visibly filled B4:D4 but did not terminate and did not
+  complete a reliable chart; exclude from strict training data.
+
+tests:
+  pytest tests/WebOSWorld/test_tau_teacher_client_on_cpu.py
+         tests/WebOSWorld/test_tau_bulk_collect_on_cpu.py
+         tests/WebOSWorld/test_tau_collect_on_cpu.py
+         tests/WebOSWorld/test_tau_advisor_collect_on_cpu.py
+         tests/WebOSWorld/test_tau_advisor_bulk_collect_on_cpu.py
+         tests/experimental/fully_async_policy/test_async_hpt_assembler.py
+         tests/experimental/fully_async_policy/test_async_hpt_tau_adapter.py
+  result: 56 passed, 4 warnings
+```
+
 ## Guardrails
 
 - Do not start large collection until local SGLang produces coherent reasoning, valid tool calls, valid multimodal screenshot handling, and materializable tau* on representative spreadsheet tasks.
@@ -1450,6 +1754,253 @@ Known data-quality issue from smoke: at least one SFT row produced `response_len
 - Do not treat reward-0 retry failures as pure budget failures. Inspect screenshot/action logs first.
 - Do not scale HPT runs until overlong tau* response/image budgets are explicit.
 - RL branch gradient smoke needs at least one prompt where `rollout.n=8` yields mixed success/failure; all-equal reward groups give zero GRPO advantage.
+
+## Active Full Regeneration Run
+
+```text
+Started on 2026-06-23:
+
+purpose:
+  regenerate the existing 457-task Tau* set under the PR #451-native
+  computer_use/content-XML contract.
+
+source parquet:
+  /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457/train.parquet
+  rows = 457
+
+output root:
+  /NHNHOME/OSWorld/data/webgym_tau_assets/qwen37plus_pr451_canonical_457_p12_20260623_120657
+
+log:
+  /NHNHOME/OSWorld/logs/nohup/qwen37plus_pr451_canonical_457_p12_20260623_120657.log
+
+provider/model:
+  provider = dashscope
+  base_url = https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1
+  model = qwen3.7-plus
+
+collection args:
+  parallelism = 12
+  max_turns = 36
+  max_tokens = 8192
+  temperature = 0.6
+  top_p = 0.95
+  teacher_timeout = 3600
+  teacher_guidance_id = spreadsheet_retry_precision_v2
+
+parallelism rationale:
+  previous qwen3.7-plus retry at parallelism=32 produced many RateLimitError
+  failures, and the documented next retry target was parallelism=8 or 12.
+  The p12 setting uses the upper recommended retry value after the p4 canonical
+  smoke passed.
+
+initial health check:
+  at 37 completed tasks:
+    status succeeded = 37
+    strict accepted = 37
+    failed = 0
+    rate_limit = 0
+    Surfgym health = ok
+
+acceptance rule:
+  use only rows with status=succeeded, reward=1.0, terminated=true,
+  termination_reason=model_done, HptSftPayload validation pass, content XML
+  PR #451 parser pass, and Qwen3.5 materialization preflight pass.
+
+completion on 2026-06-23:
+  first pass finished at 2026-06-23T15:10:55+00:00.
+  A strict-missing retry was reserved in advance and ran automatically against
+  the same output root. Because `bulk_collect.py` skips only strict-accepted
+  task outputs, this retry reran only non-strict/failed tasks.
+
+  retry summary:
+    total rerun tasks = 64
+    succeeded = 58
+    failed = 6
+    status = 0
+
+  final task-file summary, using latest per-task `tau_trajectories.jsonl`
+  rather than cumulative `bulk_manifest.jsonl` records:
+    source rows = 457
+    trajectory files = 453
+    strict accepted rows = 433
+    rejected trajectory rows = 20
+    missing/no-final-trajectory rows = 4
+
+  final HPT parquet:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457_pr451_canonical_qwen37plus_p12_retry1/train.parquet
+
+  build summary:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457_pr451_canonical_qwen37plus_p12_retry1/build_summary.json
+
+  full Qwen3.5 materialization verification:
+    checked_rows = 433
+    failures = 0
+    prompt_has_tools = true on checked rows
+    prompt_has_computer_use = true on checked rows
+    prompt_has_legacy_CLICK_schema = false on checked rows
+    assistant content contains PR #451 computer_use XML on checked rows
+    reasoning_content has no tool_call leakage
+    native assistant tool_calls are empty
+    multimodal inputs are present
+
+  note:
+    `bulk_manifest.jsonl` is cumulative across first pass and retry. Do not use
+    its raw 521 records as the accepted count. Use task directories or the
+    strict-only parquet/build summary above for final accounting.
+
+rejected-20 retry on 2026-06-24 KST:
+  The 20 rows with final trajectories but non-strict outcomes were retried once
+  with the same qwen3.7-plus sampling profile and the same
+  `spreadsheet_retry_precision_v2` teacher guidance. The retry used a 20-row
+  filtered parquet and `--force-regenerate-all` against the same tau asset root,
+  so only these 20 task directories were overwritten.
+
+  retry input:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457_pr451_canonical_qwen37plus_p12_retry1/retry_rejected20_20260624/train.parquet
+
+  retry output root:
+    /NHNHOME/OSWorld/data/webgym_tau_assets/qwen37plus_pr451_canonical_457_p12_20260623_120657
+
+  retry log:
+    /NHNHOME/OSWorld/logs/nohup/qwen37plus_pr451_rejected20_retry2_20260623_190031.log
+
+  retry result:
+    rerun tasks = 20
+    bulk succeeded = 19
+    bulk failed = 1
+    newly strict-accepted from the 20 = 8
+
+  final strict-only HPT parquet after this retry:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457_pr451_canonical_qwen37plus_p12_retry2_rejected20/train.parquet
+
+  final strict-only summary:
+    source rows = 457
+    trajectory files = 453
+    strict accepted rows = 441
+    rejected trajectory rows = 12
+    missing/no-final-trajectory rows = 16
+
+  full Qwen3.5 materialization verification:
+    checked_rows = 441
+    failures = 0
+    prompt_has_tools = true on checked rows
+    prompt_has_computer_use = true on checked rows
+    prompt_has_legacy_CLICK_schema = false on checked rows
+    assistant content contains PR #451 computer_use XML on checked rows
+    reasoning_content has no tool_call leakage
+    native assistant tool_calls are empty
+    multimodal inputs are present
+
+  guidance assessment:
+    Existing full/retry runs already used `spreadsheet_retry_precision_v2`.
+    Therefore "add the guided prompt" is not a new intervention for the
+    remaining 12 rows. A further retry should either accept stochastic marginal
+    gains under the same v2 guidance, or introduce a new hard-tail guidance id
+    targeted at the remaining failure modes. Guidance is appended only to the
+    teacher API system prompt and is not written into trainable `tau_messages`,
+    so it does not change the student-side prompt contract. It can, however,
+    bias which successful trajectories are selected.
+
+  remaining rejected trajectory rows after retry2:
+    spreadsheet_assending_amount_1_2
+    spreadsheet_calculate_monthly_total_sales_1_2
+    spreadsheet_calculate_revenue_and_summarize_1_9
+    spreadsheet_calculate_revenue_and_summarize_2_10
+    spreadsheet_calculate_revenue_and_summarize_5_7
+    spreadsheet_create_demographic_proportion_summary_tables_1_5
+    spreadsheet_recognize_pass_fail_held_9_10
+    spreadsheet_sort_by_date_1_2
+    spreadsheet_summarize_revenue_1_6
+    spreadsheet_summarize_revenue_1_7
+    spreadsheet_summarize_revenue_3_4
+    spreadsheet_summarize_revenue_6_8
+
+rejected-12 stochastic retries on 2026-06-24 KST:
+  The remaining 12 rejected trajectory rows were retried two more times with
+  the same p12 qwen3.7-plus profile and the same
+  `spreadsheet_retry_precision_v2` teacher guidance.
+
+  retry input:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457_pr451_canonical_qwen37plus_p12_retry2_rejected20/retry_rejected12_20260624/train.parquet
+
+  retry log:
+    /NHNHOME/OSWorld/logs/nohup/qwen37plus_pr451_rejected12_retry3_retry4_20260624.log
+
+  execution:
+    retry3 force-regenerated all 12 rows:
+      failed = 1
+      skipped = 0
+      succeeded = 11
+    retry4 reused the same 12-row parquet without force regeneration:
+      already strict rows were skipped by `bulk_collect.py`
+      failed = 2
+      skipped = 0
+      succeeded = 8
+
+  newly strict-accepted after retry3/retry4:
+    spreadsheet_calculate_revenue_and_summarize_2_10
+    spreadsheet_summarize_revenue_1_6
+    spreadsheet_summarize_revenue_3_4
+
+  final strict-only HPT parquet after retry4:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_star_457_pr451_canonical_qwen37plus_p12_retry4_rejected12/train.parquet
+
+  final strict-only summary:
+    source rows = 457
+    trajectory files = 453
+    strict accepted rows = 444
+    rejected trajectory rows = 9
+    missing/no-final-trajectory rows = 13
+
+  full Qwen3.5 materialization verification:
+    checked_rows = 444
+    failures = 0
+    prompt_has_tools = true on checked rows
+    prompt_has_computer_use = true on checked rows
+    prompt_has_legacy_CLICK_schema = false on checked rows
+    assistant content contains PR #451 computer_use XML on checked rows
+    reasoning_content has no tool_call leakage
+    native assistant tool_calls are empty
+    multimodal inputs are present
+
+  remaining rejected trajectory rows after retry4:
+    spreadsheet_assending_amount_1_2
+    spreadsheet_calculate_monthly_total_sales_1_2
+    spreadsheet_calculate_revenue_and_summarize_1_9
+    spreadsheet_calculate_revenue_and_summarize_5_7
+    spreadsheet_create_demographic_proportion_summary_tables_1_5
+    spreadsheet_recognize_pass_fail_held_9_10
+    spreadsheet_sort_by_date_1_2
+    spreadsheet_summarize_revenue_1_7
+    spreadsheet_summarize_revenue_6_8
+
+completed 457-row HPT dataset on 2026-06-24 KST:
+  A final full-row dataset was built for HPT launch consistency. It keeps all
+  457 original prompt rows, clears the old/source `tau_messages` column, and
+  fills only the 444 strict PR #451-native Tau* rows from the retry4 artifact.
+  The remaining 13 rows have `tau_messages = null`, so HPT will skip them in
+  `HptTauStore.from_parquet()` and leave those prompts on the RL fallback path.
+
+  final full-row dataset:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_pr451_457_rows_444_tau/train.parquet
+
+  build summary:
+    /NHNHOME/OSWorld/data/webgym_hpt_tau_pr451_457_rows_444_tau/build_summary.json
+
+  verification:
+    full rows = 457
+    tau_messages non-null = 444
+    tau_messages null = 13
+    HptTauStore loaded payloads = 444
+    non-null prompt_uid set equals strict retry4 prompt_uid set = true
+
+  important:
+    Do not fill the 13 null rows with reward-0 or non-terminated trajectories.
+    `tau_messages` is a supervised teacher target in HPT, not an audit log.
+    Failed or non-terminated trajectories should remain absent/null so the
+    corresponding prompt can continue through the RL branch instead.
+```
 
 ## Next Steps
 
