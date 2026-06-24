@@ -13,6 +13,7 @@ from WebOSWorld.tau.teacher_client import (
     normalize_openai_tool_call,
     resolve_qwen_tau_api_key,
 )
+from WebOSWorld.tau.runtime import canonicalize_assistant_for_pr451_sft
 
 
 def test_load_dashscope_api_key_prefers_canonical_env_and_falls_back_to_workspace_typo(tmp_path):
@@ -173,3 +174,41 @@ def test_assistant_message_from_openai_message_preserves_reasoning_and_tool_call
             }
         ],
     }
+
+
+def test_canonicalize_assistant_for_pr451_sft_moves_tool_call_to_content_xml():
+    assistant = {
+        "role": "assistant",
+        "content": "I will click the visible cell.",
+        "reasoning_content": "The target is the highlighted cell.",
+        "tool_calls": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "computer_use",
+                    "arguments": {"action": "left_click", "coordinate": [531, 582]},
+                },
+            }
+        ],
+    }
+
+    canonical = canonicalize_assistant_for_pr451_sft(assistant)
+
+    assert canonical["role"] == "assistant"
+    assert canonical["reasoning_content"] == "The target is the highlighted cell.\nI will click the visible cell."
+    assert "<tool_call>" not in canonical["reasoning_content"]
+    assert canonical["content"] == "\n".join(
+        [
+            "<tool_call>",
+            "<function=computer_use>",
+            "<parameter=action>",
+            "left_click",
+            "</parameter>",
+            "<parameter=coordinate>",
+            "[531, 582]",
+            "</parameter>",
+            "</function>",
+            "</tool_call>",
+        ]
+    )
+    assert "tool_calls" not in canonical

@@ -293,6 +293,53 @@ def test_hpt_batch_assembler_passes_processor_to_tau_adapter():
     assert assembler.adapter.processor is processor
 
 
+def test_hpt_batch_assembler_passes_active_tool_schema_to_tau_adapter(tmp_path):
+    tool_schema = {
+        "type": "function",
+        "function": {
+            "name": "computer_use",
+            "parameters": {
+                "type": "object",
+                "properties": {"action": {"type": "string", "enum": ["left_click"]}},
+                "required": ["action"],
+            },
+        },
+    }
+    tool_config_path = tmp_path / "webgym_rl_tool_config.yaml"
+    tool_config_path.write_text(
+        """
+tools:
+  - class_name: verl.tools.web_osgym_tool.WebOsGymTool
+    config: {}
+    tool_schema:
+      type: function
+      function:
+        name: computer_use
+        parameters:
+          type: object
+          properties:
+            action:
+              type: string
+              enum:
+                - left_click
+          required:
+            - action
+""",
+        encoding="utf-8",
+    )
+    config = _config()
+    OmegaConf.update(
+        config,
+        "actor_rollout_ref.rollout.multi_turn.tool_config_path",
+        str(tool_config_path),
+        merge=True,
+    )
+
+    assembler = HptBatchAssembler(config=config, tokenizer=_TinyChatTokenizer())
+
+    assert assembler.adapter.tools == [tool_schema]
+
+
 def test_hpt_materializer_reuses_cached_multimodal_inputs_without_processor_recompute():
     materializer = object.__new__(_HptAgentLoopMaterializer)
     cached = {

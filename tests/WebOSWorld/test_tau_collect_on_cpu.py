@@ -230,11 +230,15 @@ def test_collector_builds_tau_messages_from_realistic_start_action_reward_flow()
         "assistant",
     ]
     assert result.tau_messages[3]["reasoning_content"].startswith("The second paragraph")
-    assert result.tau_messages[3]["tool_calls"][0]["function"]["name"] == "computer_use"
-    assert result.tau_messages[3]["tool_calls"][0]["function"]["arguments"]["action"] == "left_click"
+    assert "tool_calls" not in result.tau_messages[3]
+    assert "<tool_call>" not in result.tau_messages[3]["reasoning_content"]
+    assert "<function=computer_use>" in result.tau_messages[3]["content"]
+    assert "<parameter=action>\nleft_click\n</parameter>" in result.tau_messages[3]["content"]
+    assert "<parameter=coordinate>\n[510, 120]\n</parameter>" in result.tau_messages[3]["content"]
     assert result.tau_messages[4]["content"][0]["type"] == "image"
-    assert result.tau_messages[-1]["tool_calls"][0]["function"]["name"] == "computer_use"
-    assert result.tau_messages[-1]["tool_calls"][0]["function"]["arguments"]["action"] == "terminate"
+    assert "tool_calls" not in result.tau_messages[-1]
+    assert "<function=computer_use>" in result.tau_messages[-1]["content"]
+    assert "<parameter=action>\nterminate\n</parameter>" in result.tau_messages[-1]["content"]
     assert qwen_client.requests[0]["messages"][1]["content"][1]["type"] == "image_url"
     assert qwen_client.requests[1]["messages"][-1]["content"][1]["type"] == "image_url"
     assert "reasoning_content" not in qwen_client.requests[1]["messages"][2]

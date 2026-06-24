@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from numbers import Integral
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+import yaml
+from omegaconf import OmegaConf
 
 from verl import DataProto
 from verl.experimental.agent_loop.agent_loop import (
@@ -69,7 +72,11 @@ class HptBatchAssembler:
             raise ValueError("HptBatchAssembler requires async_hpt.enabled=true.")
         self.tokenizer = tokenizer
         self.processor = processor
-        self.adapter = HptTauToAgentLoopOutputAdapter(tokenizer=tokenizer, processor=processor)
+        self.adapter = HptTauToAgentLoopOutputAdapter(
+            tokenizer=tokenizer,
+            processor=processor,
+            tools=_load_hpt_tool_schemas_from_config(config),
+        )
         self._materializer: _HptAgentLoopMaterializer | None = None
 
     def materialize_rollout_sample(self, rollout_sample) -> DataProto:
@@ -348,3 +355,19 @@ def _object_array(values: list[Any]) -> np.ndarray:
     for idx, value in enumerate(values):
         array[idx] = value
     return array
+
+
+def _load_hpt_tool_schemas_from_config(config) -> list[dict[str, Any]] | None:
+    tool_config_path = OmegaConf.select(
+        config,
+        "actor_rollout_ref.rollout.multi_turn.tool_config_path",
+        default=None,
+    )
+    if not tool_config_path:
+        return None
+
+    path = Path(str(tool_config_path)).expanduser()
+    with path.open("r", encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle) or {}
+    tools = payload.get("tools") or []
+    return [dict(tool["tool_schema"]) for tool in tools if "tool_schema" in tool]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -150,6 +151,91 @@ COMPUTER_USE_MODIFIED_ACTIONS = {
     "scroll",
     "hscroll",
 }
+
+
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>.*?</tool_call>", re.DOTALL)
+
+
+def computer_use_tool_call_to_pr451_xml(tool_call: dict[str, Any]) -> str:
+    function = tool_call.get("function")
+    if not isinstance(function, dict):
+        raise ValueError("tool_call.function must be a dict")
+    name = function.get("name")
+    if name != COMPUTER_USE_TOOL_NAME:
+        raise ValueError(f"Tau* trainable target only accepts computer_use tool calls, got {name!r}")
+    arguments = function.get("arguments") or {}
+    if not isinstance(arguments, dict):
+        raise ValueError("computer_use arguments must be a dict")
+
+    parameter_names = ["action", "keys", "text", "coordinate", "pixels", "time", "status"]
+    parameter_names.extend(sorted(key for key in arguments if key not in parameter_names))
+    lines = ["<tool_call>", f"<function={COMPUTER_USE_TOOL_NAME}>"]
+    for parameter_name in parameter_names:
+        if parameter_name not in arguments:
+            continue
+        value = arguments[parameter_name]
+        if isinstance(value, str):
+            rendered_value = value
+        else:
+            rendered_value = json.dumps(value, ensure_ascii=False)
+        lines.extend(
+            [
+                f"<parameter={parameter_name}>",
+                rendered_value,
+                "</parameter>",
+            ]
+        )
+    lines.extend([f"</function>", "</tool_call>"])
+    return "\n".join(lines)
+
+
+def _strip_tool_call_blocks(text: str | None) -> str:
+    if not text:
+        return ""
+    return _TOOL_CALL_BLOCK_RE.sub("", text).strip()
+
+
+def canonicalize_assistant_for_pr451_sft(assistant: dict[str, Any]) -> dict[str, Any]:
+    """Convert a provider assistant response into the PR #451 trainable target form.
+
+    Collection still uses the raw structured tool_calls for execution. This
+    canonical view is only for tau_messages/SFT so the executable action is in
+    assistant.content, the field consumed by the PR #451 qwen35vl benchmark.
+    """
+
+    if assistant.get("role", "assistant") != "assistant":
+        raise ValueError(f"Expected assistant message, got role={assistant.get('role')!r}")
+
+    raw_content = assistant.get("content") or ""
+    if not isinstance(raw_content, str):
+        raw_content = str(raw_content)
+    raw_reasoning = assistant.get("reasoning_content") or ""
+    if not isinstance(raw_reasoning, str):
+        raw_reasoning = str(raw_reasoning)
+
+    tool_calls = assistant.get("tool_calls") or []
+    if tool_calls:
+        content = "\n".join(computer_use_tool_call_to_pr451_xml(tool_call) for tool_call in tool_calls)
+        extra_reasoning = _strip_tool_call_blocks(raw_content)
+    else:
+        content_blocks = _TOOL_CALL_BLOCK_RE.findall(raw_content)
+        content = "\n".join(block.strip() for block in content_blocks) if content_blocks else raw_content.strip()
+        extra_reasoning = _strip_tool_call_blocks(raw_content) if content_blocks else ""
+
+    reasoning_parts = []
+    stripped_reasoning = _strip_tool_call_blocks(raw_reasoning)
+    if stripped_reasoning:
+        reasoning_parts.append(stripped_reasoning)
+    if extra_reasoning:
+        reasoning_parts.append(extra_reasoning)
+
+    canonical = {
+        "role": "assistant",
+        "content": content,
+    }
+    if reasoning_parts:
+        canonical["reasoning_content"] = "\n".join(reasoning_parts)
+    return canonical
 
 
 def _normalize_key(value: Any) -> Any:

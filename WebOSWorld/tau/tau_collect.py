@@ -20,6 +20,7 @@ from WebOSWorld.tau.runtime import (
     append_observation_to_api_history,
     append_teacher_guidance_to_system_prompt,
     api_observation_content,
+    canonicalize_assistant_for_pr451_sft,
     computer_use_tool_calls_to_server_actions,
     image_size,
     image_to_data_url,
@@ -176,7 +177,7 @@ class WebGymTauCollector:
                 top_p=self.top_p,
                 max_tokens=self.max_tokens,
             )
-            tau_messages.append(assistant)
+            tau_messages.append(canonicalize_assistant_for_pr451_sft(assistant))
 
             tool_calls = assistant.get("tool_calls") or []
             if not tool_calls:

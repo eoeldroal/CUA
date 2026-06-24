@@ -298,20 +298,18 @@ def test_advisor_distilled_collector_uses_scheduled_advisor_and_keeps_trace_sepa
     assert "Header cell is selected." in first_advisor_request["observations"][2]["observation_text"]
 
     assistant_messages = [message for message in trajectory.tau_messages if message["role"] == "assistant"]
-    assert assistant_messages[0]["tool_calls"][0]["function"]["name"] == "computer_use"
-    assert assistant_messages[0]["tool_calls"][0]["function"]["arguments"] == {
-        "action": "left_click",
-        "coordinate": [10, 10],
-    }
-    assert assistant_messages[1]["tool_calls"][0]["function"]["arguments"] == {
-        "action": "left_click",
-        "coordinate": [20, 20],
-    }
+    assert "tool_calls" not in assistant_messages[0]
+    assert "<function=computer_use>" in assistant_messages[0]["content"]
+    assert "<parameter=action>\nleft_click\n</parameter>" in assistant_messages[0]["content"]
+    assert "<parameter=coordinate>\n[10, 10]\n</parameter>" in assistant_messages[0]["content"]
+    assert "tool_calls" not in assistant_messages[1]
+    assert "<parameter=action>\nleft_click\n</parameter>" in assistant_messages[1]["content"]
+    assert "<parameter=coordinate>\n[20, 20]\n</parameter>" in assistant_messages[1]["content"]
     assert assistant_messages[2]["reasoning_content"].startswith("The header cells are in the top-left")
-    assert assistant_messages[2]["tool_calls"][0]["function"]["arguments"] == {
-        "action": "left_click",
-        "coordinate": [70, 139],
-    }
+    assert "<tool_call>" not in assistant_messages[2]["reasoning_content"]
+    assert "tool_calls" not in assistant_messages[2]
+    assert "<parameter=action>\nleft_click\n</parameter>" in assistant_messages[2]["content"]
+    assert "<parameter=coordinate>\n[70, 139]\n</parameter>" in assistant_messages[2]["content"]
     assert "I will click the middle" not in serialized_tau
     assert "Do not click the center" not in serialized_tau
     assert "Reviewer advice" not in serialized_tau
