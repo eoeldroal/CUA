@@ -218,6 +218,7 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
             "global_steps": extra_fields.get("global_steps"),
             "min_global_steps": extra_fields.get("min_global_steps"),
             "max_global_steps": extra_fields.get("max_global_steps"),
+            "partial_rollout_resume_count": extra_fields.get("partial_rollout_resume_count"),
         }
 
     def _record_generation_abort(

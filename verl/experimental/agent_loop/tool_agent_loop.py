@@ -170,6 +170,13 @@ class ToolAgentLoop(AgentLoopBase):
                 max_global_steps if current_max is None else max(current_max, max_global_steps)
             )
 
+        partial_rollout_resume_count = output_extra_fields.get("partial_rollout_resume_count")
+        if partial_rollout_resume_count is not None:
+            current_count = agent_data.extra_fields.get("partial_rollout_resume_count", 0)
+            agent_data.extra_fields["partial_rollout_resume_count"] = int(current_count) + int(
+                partial_rollout_resume_count
+            )
+
     @rollout_trace_op
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         messages = list(kwargs["raw_prompt"])

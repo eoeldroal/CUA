@@ -128,12 +128,6 @@ def validate_async_hpt_config(config: DictConfig) -> AsyncHptConfig:
                 "async_hpt.trajectory_scheduler.enabled requires actor_rollout_ref.rollout.n > 1; "
                 f"got {rollout_n}"
             )
-        partial_rollout = OmegaConf.select(config, "async_training.partial_rollout", default=False)
-        if partial_rollout is not False:
-            raise ValueError(
-                "async_hpt.trajectory_scheduler.enabled requires async_training.partial_rollout=False"
-            )
-
     rollout_correction = OmegaConf.select(config, "algorithm.rollout_correction", default=None)
     if rollout_correction is not None:
         bypass_mode = OmegaConf.select(config, "algorithm.rollout_correction.bypass_mode", default=False)

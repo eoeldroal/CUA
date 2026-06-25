@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 import ray
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from verl.experimental.agent_loop.agent_loop import (
     AgentLoopManager,
@@ -81,6 +81,11 @@ class FullyAsyncLLMServerManager(AsyncLLMServerManager):
             num_preempted=0,
         )
         min_global_steps, max_global_steps = None, None
+        partial_rollout_resume_count = 0
+        consecutive_empty_abort_count = 0
+        calculate_log_probs = bool(
+            OmegaConf.select(self.config, "actor_rollout_ref.rollout.calculate_log_probs", default=False)
+        )
 
         while True:
             # 1. generate tokens
@@ -93,6 +98,17 @@ class FullyAsyncLLMServerManager(AsyncLLMServerManager):
             )
 
             # 2. merge output into final_output
+            if calculate_log_probs:
+                if output.log_probs is None and output.token_ids:
+                    raise ValueError(
+                        "rollout.calculate_log_probs=True but generated token log_probs are missing "
+                        f"for partial rollout chunk with {len(output.token_ids)} tokens."
+                    )
+                if output.log_probs is not None and len(output.log_probs) != len(output.token_ids):
+                    raise ValueError(
+                        "rollout.calculate_log_probs=True but generated token log_probs length "
+                        f"{len(output.log_probs)} does not match token_ids length {len(output.token_ids)}."
+                    )
             final_output.token_ids.extend(output.token_ids)
             if output.log_probs is not None:
                 final_output.log_probs.extend(output.log_probs)
@@ -124,11 +140,22 @@ class FullyAsyncLLMServerManager(AsyncLLMServerManager):
                     break
 
             # 4. check stop reason
-            if output.stop_reason not in ("aborted", "abort") or not self.config.async_training.partial_rollout:
+            should_resume_partial_rollout = (
+                output.stop_reason in ("aborted", "abort") and self.config.async_training.partial_rollout
+            )
+            if not should_resume_partial_rollout:
                 break
+            if output.token_ids:
+                consecutive_empty_abort_count = 0
+            else:
+                if consecutive_empty_abort_count >= 1:
+                    break
+                consecutive_empty_abort_count += 1
+            partial_rollout_resume_count += 1
         final_output.extra_fields["global_steps"] = global_steps
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
+        final_output.extra_fields["partial_rollout_resume_count"] = partial_rollout_resume_count
         return final_output
 
 

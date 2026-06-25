@@ -100,7 +100,7 @@ def test_validate_async_hpt_config_rejects_trajectory_scheduler_without_async_ro
         validate_async_hpt_config(config)
 
 
-def test_validate_async_hpt_config_rejects_trajectory_scheduler_with_partial_rollout():
+def test_validate_async_hpt_config_accepts_trajectory_scheduler_with_partial_rollout():
     config = _hpt_config(
         **{
             "async_hpt.trajectory_scheduler.enabled": True,
@@ -108,8 +108,9 @@ def test_validate_async_hpt_config_rejects_trajectory_scheduler_with_partial_rol
         }
     )
 
-    with pytest.raises(ValueError, match="trajectory_scheduler.*partial_rollout=False"):
-        validate_async_hpt_config(config)
+    hpt_config = validate_async_hpt_config(config)
+
+    assert hpt_config.trajectory_scheduler.enabled is True
 
 
 def test_validate_async_hpt_config_disabled_is_noop_for_hpt_specific_contracts():

@@ -920,6 +920,76 @@ def test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop():
     asyncio.run(_run())
 
 
+def test_generation_preserves_recovered_partial_rollout_without_infra_abort():
+    class _RecoveredServerManager:
+        async def generate(self, **kwargs):
+            del kwargs
+            return TokenOutput(
+                token_ids=[301, 302],
+                log_probs=[-0.1, -0.2],
+                num_preempted=1,
+                stop_reason="stop",
+                extra_fields={
+                    "global_steps": 26,
+                    "min_global_steps": 25,
+                    "max_global_steps": 26,
+                    "partial_rollout_resume_count": 1,
+                    "rollout_server_id": "student-replica-0",
+                    "rollout_request_instance_id": "request-instance-0",
+                    "rollout_remote_generate_ms": 456.7,
+                },
+            )
+
+    class _NoToolParser:
+        last_parse_error = None
+
+        async def extract_tool_calls(self, response_ids, tools):
+            del response_ids, tools
+            return "", []
+
+    async def _run():
+        loop = _make_loop()
+        loop.rollout_config = SimpleNamespace(
+            name="sglang",
+            skip_tokenizer_init=True,
+            custom={},
+            multi_turn=SimpleNamespace(
+                web_osgym_window_enable=False,
+                web_osgym_window_history_n=1,
+                web_osgym_window_max_images_per_sample=6,
+            ),
+        )
+        loop.server_manager = _RecoveredServerManager()
+        loop.tool_parser = _NoToolParser()
+        loop.tool_parser_name = "noop"
+
+        agent_data = _agent_data(_FakeWebTool())
+        agent_data.prompt_ids = [100]
+        agent_data.extra_fields["web_osgym_task_id"] = "task-123"
+        agent_data.extra_fields["web_osgym_reward_fetched"] = True
+        agent_data.extra_fields["web_osgym_env_reward_score"] = 0.0
+
+        state = await loop._handle_generating_state(agent_data, {})
+        output = loop._finalize_web_agent_output(agent_data)
+
+        assert state == AgentState.TERMINATED
+        assert "infra_abort" not in agent_data.extra_fields
+        assert agent_data.response_mask == [1, 1]
+        assert agent_data.response_logprobs == [-0.1, -0.2]
+        assert agent_data.extra_fields["partial_rollout_resume_count"] == 1
+        generation = agent_data.extra_fields["web_osgym_assistant_turns"][-1]["generation"]
+        assert generation["stop_reason"] == "stop"
+        assert generation["partial_rollout_resume_count"] == 1
+        assert generation["min_global_steps"] == 25
+        assert generation["max_global_steps"] == 26
+        assert output.response_ids == [301, 302]
+        assert output.response_mask == [1, 1]
+        assert output.response_logprobs == [-0.1, -0.2]
+        assert output.extra_fields["partial_rollout_resume_count"] == 1
+
+    asyncio.run(_run())
+
+
 def test_generation_caps_per_turn_max_new_tokens_by_remaining_budget():
     async def _run():
         loop = _make_integration_loop(_FakeWebTool())

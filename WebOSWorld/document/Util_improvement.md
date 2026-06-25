@@ -48,6 +48,156 @@ V1 does not add wall-clock TTL, retry/top-up, policy-version drop, or trainer-fa
 
 ---
 
+## Partial Rollout Recovery Extension
+
+The next implementation step keeps the V1 scheduler contract and only enables
+sample-level recovery for sync-induced generation aborts:
+
+```text
+async_hpt.trajectory_scheduler.enabled = true
+async_training.partial_rollout = true
+async_hpt.k_max = null
+```
+
+This is not a new HPT routing mode. The HPT learner boundary remains prompt
+level:
+
+```text
+trajectory attempts
+  -> HptPromptGroupAccumulator
+  -> prompt-level RolloutSample
+  -> HptRolloutGate
+  -> MessageQueue
+  -> HptBatchAssembler
+  -> Trainer
+```
+
+The recovery rule is final-output based:
+
+```text
+intermediate abort + final stop:
+  recovered attempt
+  allowed into accumulator
+
+final abort:
+  infra abort
+  failed attempt
+  drop the whole prompt group before HPT gate / queue put
+```
+
+RL old logprobs must still come from rollout-time logprobs. For partial rollout,
+that means concatenating each generated chunk's token-level logprobs in response
+order:
+
+```text
+chunk 1 token_ids/log_probs
++ chunk 2 token_ids/log_probs
++ ...
+= final response_ids / rollout_log_probs
+```
+
+Do not recompute the full response old logprob from the latest policy. The
+latest/current policy logprob is computed later by the learner as the numerator
+side of the policy ratio; it is not the rollout old-policy anchor.
+
+The extension intentionally keeps staleness permissive for the first experiment:
+
+```text
+async_hpt.k_max remains unset
+min_global_steps / max_global_steps are preserved for observation
+no partial span drop is added in this step
+```
+
+Safety is enforced through fail-closed data integrity checks rather than a new
+staleness policy:
+
+```text
+calculate_log_probs=true and generated tokens have no log_probs:
+  raise immediately
+
+len(token_ids) != len(log_probs) for a generated chunk:
+  raise immediately
+
+response_mask / rollout_log_probs mismatch later in HPT assembly:
+  raise immediately via existing checks
+
+two consecutive abort chunks with no generated tokens:
+  stop resuming and return the final abort
+  let the existing WebOSGym infra_abort -> HPT group drop path handle it
+```
+
+Implementation status:
+
+```text
+config validation:
+  trajectory scheduler + partial rollout combination is allowed
+
+FullyAsyncLLMServerManager.generate:
+  concatenates token_ids/log_probs across resumed chunks
+  records partial_rollout_resume_count
+  preserves min_global_steps / max_global_steps
+  fails closed on chunk-level logprob corruption
+  avoids infinite no-progress abort resume loops
+
+WebOSGym agent loop:
+  recovered final stop is not marked infra_abort
+  final abort remains infra_abort
+  partial_rollout_resume_count is preserved in agent extra_fields and diagnostics
+
+Deferred materializer:
+  recovered response_logprobs materialize into rollout_log_probs
+  min/max global steps and partial recovery metadata remain in non_tensor_batch
+
+launcher:
+  async_training.partial_rollout=true in the HPT launcher
+```
+
+Focused verification:
+
+```bash
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_partial_rollout_resume.py \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py::test_validate_async_hpt_config_accepts_trajectory_scheduler_with_partial_rollout \
+  -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/agent_loop/test_web_tool_agent_loop_on_cpu.py::test_generation_preserves_recovered_partial_rollout_without_infra_abort \
+  tests/experimental/agent_loop/test_web_tool_agent_loop_on_cpu.py::test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop \
+  -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_hpt_trajectory_scheduler_on_cpu.py \
+  tests/experimental/fully_async_policy/test_async_hpt_integration.py \
+  -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_async_hpt_config.py \
+  tests/experimental/fully_async_policy/test_async_hpt_assembler.py \
+  tests/experimental/fully_async_policy/test_async_hpt_training.py \
+  -q
+
+/home/sogang_nlpy/miniconda3/envs/skd-cudnn/bin/python -m pytest \
+  tests/experimental/fully_async_policy/test_detach_utils_on_cpu.py \
+  tests/experimental/fully_async_policy/test_async_hpt_real_processor_materialization.py \
+  -q
+```
+
+Observed status:
+
+```text
+partial rollout focused tests: passed
+partial rollout edge cases: passed
+WebOSGym recovered/final abort tests: passed
+deferred materializer rollout_log_probs test: passed
+HPT trajectory scheduler + integration tests: passed
+HPT config / assembler / training tests: passed
+detach utils / real processor materialization tests: passed
+combined HPT/WebTool regression suite: 94 passed
+CUDA old-logprob anchor smoke on NVIDIA B200: passed
+```
+
+---
+
 ## Current Contract
 
 The current HPT rollout path is:

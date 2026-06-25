@@ -145,11 +145,9 @@ HPT_ASYNC_ARGS=(
     async_training.max_inflight_prompt_groups=12
     async_training.max_completed_prompt_groups=24
 
-    # Changed from the regular RL launcher's partial_rollout=True. HPT v1 keeps
-    # one RolloutSample as one prompt's rollout.n group from a single submission,
-    # which keeps route decisions, prompt_uid matching, and tau* fallback easier
-    # to audit before partial rollout expansion is reintroduced.
-    async_training.partial_rollout=False
+    # Keep sync-induced generation aborts recoverable. Recovered chunks still
+    # assemble into the same prompt-level HPT RolloutSample contract.
+    async_training.partial_rollout=True
 
     async_training.use_trainer_do_validate=False
 )
