@@ -1,4 +1,6 @@
+import json
 import unittest
+from types import SimpleNamespace
 
 from PIL import Image
 
@@ -128,6 +130,52 @@ class TestWebOsGymTool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool._instance_dict[instance_id]["screen_width"], 1920)
         self.assertEqual(tool._instance_dict[instance_id]["screen_height"], 1080)
 
+    async def test_tool_create_emits_rollout_phase_trace_for_start_and_image_decode(self):
+        class _FakeClient:
+            async def start(self, **kwargs):
+                del kwargs
+
+                class _Response:
+                    text = "A11Y_TREE:\nroot"
+                    image_b64 = "initial-image-b64"
+                    image = Image.new("RGB", (800, 600), "white")
+
+                return _Response()
+
+        tool = WebOsGymTool(config={"base_url": "http://env"}, tool_schema=_tool_schema())
+        tool.client = _FakeClient()
+
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+
+        stdout = StringIO()
+        with patch.dict("os.environ", {"VERL_ROLLOUT_TRACE": "1"}, clear=False), redirect_stdout(stdout):
+            await tool.create(task_id="12345", request_id=101, include_a11y=True)
+
+        payloads = [
+            json.loads(line.removeprefix("[ROLLOUT_TRACE] "))
+            for line in stdout.getvalue().splitlines()
+            if line.startswith("[ROLLOUT_TRACE] ")
+        ]
+        stages = {payload["stage"] for payload in payloads}
+        self.assertIn("web_tool.start_http_begin", stages)
+        self.assertIn("web_tool.start_http_done", stages)
+        self.assertIn("web_tool.image_decode_done", stages)
+
+        start_done = next(payload for payload in payloads if payload["stage"] == "web_tool.start_http_done")
+        self.assertEqual(start_done["tool_request_id"], 101)
+        self.assertEqual(start_done["task_id"], "12345")
+        self.assertEqual(start_done["image_b64_len"], len("initial-image-b64"))
+
+        image_done = next(
+            payload
+            for payload in payloads
+            if payload["stage"] == "web_tool.image_decode_done" and payload.get("operation") == "start"
+        )
+        self.assertEqual(image_done["image_width"], 800)
+        self.assertEqual(image_done["image_height"], 600)
+
     async def test_tool_create_does_not_restore_instance_when_start_fails(self):
         class _FakeClient:
             async def start(self, **kwargs):
@@ -202,6 +250,55 @@ class TestWebOsGymTool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metrics["action_count"], 1)
         self.assertEqual(seen["request_id"], 101)
         self.assertEqual(seen["task_id"], "12345")
+
+    async def test_tool_execute_emits_rollout_phase_trace_for_http_and_image_decode(self):
+        class _FakeClient:
+            async def action(self, **kwargs):
+                del kwargs
+
+                class _Response:
+                    text = "A11Y_TREE:\nnext"
+                    image_b64 = "fake-image-b64"
+                    image = Image.new("RGB", (640, 480), "white")
+
+                return _Response()
+
+        tool = WebOsGymTool(config={"base_url": "http://env"}, tool_schema=_tool_schema())
+        tool.client = _FakeClient()
+        tool._instance_dict["i1"] = self._instance_state()
+
+        from io import StringIO
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+
+        stdout = StringIO()
+        with patch.dict("os.environ", {"VERL_ROLLOUT_TRACE": "1"}, clear=False), redirect_stdout(stdout):
+            await tool.execute(
+                "i1",
+                {"actions": [{"action_type": "CLICK", "x": 1, "y": 2}]},
+                agent_data=SimpleNamespace(request_id="agent-request-1", extra_fields={}),
+            )
+
+        payloads = [
+            json.loads(line.removeprefix("[ROLLOUT_TRACE] "))
+            for line in stdout.getvalue().splitlines()
+            if line.startswith("[ROLLOUT_TRACE] ")
+        ]
+        stages = {payload["stage"] for payload in payloads}
+        self.assertIn("web_tool.action_http_begin", stages)
+        self.assertIn("web_tool.action_http_done", stages)
+        self.assertIn("web_tool.image_decode_done", stages)
+        self.assertIn("web_tool.action_complete", stages)
+
+        action_done = next(payload for payload in payloads if payload["stage"] == "web_tool.action_http_done")
+        self.assertEqual(action_done["agent_request_id"], "agent-request-1")
+        self.assertEqual(action_done["tool_request_id"], 101)
+        self.assertEqual(action_done["task_id"], "12345")
+        self.assertEqual(action_done["image_b64_len"], len("fake-image-b64"))
+
+        image_done = next(payload for payload in payloads if payload["stage"] == "web_tool.image_decode_done")
+        self.assertEqual(image_done["image_width"], 640)
+        self.assertEqual(image_done["image_height"], 480)
 
     async def test_tool_execute_logs_final_server_payload_before_action_request(self):
         seen = {}

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ from verl.experimental.agent_loop.web_osgym_trajectory_logger import WebOsGymTra
 from verl.experimental.agent_loop.web_osgym_windowing import build_mini_step_image_spans
 from verl.utils.chat_template import apply_chat_template
 from verl.utils.profiler import simple_timer
+from verl.utils.rollout_phase_trace import trace_rollout_phase
 from verl.utils.rollout_trace import rollout_trace_op
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.rollout.replica import TokenOutput
@@ -215,6 +217,7 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
             "request_id": agent_data.request_id,
             "request_instance_id": extra_fields.get("rollout_request_instance_id"),
             "remote_generate_ms": extra_fields.get("rollout_remote_generate_ms"),
+            "remote_generate_chunk_count": extra_fields.get("rollout_remote_generate_chunk_count"),
             "global_steps": extra_fields.get("global_steps"),
             "min_global_steps": extra_fields.get("min_global_steps"),
             "max_global_steps": extra_fields.get("max_global_steps"),
@@ -989,7 +992,22 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
             if not agent_data.extra_fields.get("web_osgym_reward_fetched"):
                 await self._finalize_with_web_osgym_reward(agent_data, termination_reason="system_stop")
             return AgentState.TERMINATED
+        build_t0 = time.monotonic()
         generation_inputs = await self._build_web_osgym_generation_inputs(agent_data)
+        build_ms = (time.monotonic() - build_t0) * 1000
+        trace_rollout_phase(
+            "web_agent.generation_input_build_done",
+            request_id=agent_data.request_id,
+            elapsed_ms=round(build_ms, 1),
+            prompt_len=len(generation_inputs.prompt_ids),
+            server_prompt_len=len(generation_inputs.server_prompt_ids)
+            if generation_inputs.server_prompt_ids is not None
+            else None,
+            image_count=len(generation_inputs.images) if generation_inputs.images is not None else 0,
+            video_count=len(generation_inputs.videos) if generation_inputs.videos is not None else 0,
+            window_used=generation_inputs.window_used,
+            selected_step_count=len(generation_inputs.selected_step_indices),
+        )
         active_tool_schemas = getattr(agent_data, "_active_tool_schemas", self.tool_schemas)
         effective_sampling_params = self._build_generation_sampling_params(sampling_params, active_tool_schemas)
         effective_sampling_params = self._apply_assistant_response_token_cap(
@@ -1005,12 +1023,32 @@ class WebOsGymToolAgentLoop(WebOsGymLoopMixin, ToolAgentLoop):
             )
         response_start = len(agent_data.response_mask)
         with simple_timer("generate_sequences", agent_data.metrics):
+            trace_rollout_phase(
+                "web_agent.generate_begin",
+                request_id=agent_data.request_id,
+                request_prompt_len=len(request_prompt_ids),
+                image_count=len(generation_inputs.images) if generation_inputs.images is not None else 0,
+                video_count=len(generation_inputs.videos) if generation_inputs.videos is not None else 0,
+                window_used=generation_inputs.window_used,
+            )
+            generate_t0 = time.monotonic()
             output: TokenOutput = await self.server_manager.generate(
                 request_id=agent_data.request_id,
                 prompt_ids=request_prompt_ids,
                 sampling_params=effective_sampling_params,
                 image_data=generation_inputs.images,
                 video_data=generation_inputs.videos,
+            )
+            generate_ms = (time.monotonic() - generate_t0) * 1000
+            trace_rollout_phase(
+                "web_agent.generate_done",
+                request_id=agent_data.request_id,
+                elapsed_ms=round(generate_ms, 1),
+                request_prompt_len=len(request_prompt_ids),
+                image_count=len(generation_inputs.images) if generation_inputs.images is not None else 0,
+                video_count=len(generation_inputs.videos) if generation_inputs.videos is not None else 0,
+                output_tokens=len(output.token_ids),
+                stop_reason=output.stop_reason,
             )
         if agent_data.metrics.get("num_preempted") is None:
             agent_data.metrics["num_preempted"] = output.num_preempted if output.num_preempted is not None else -1

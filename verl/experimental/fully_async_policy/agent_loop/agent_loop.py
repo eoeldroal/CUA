@@ -13,6 +13,7 @@
 # limitations under the License.
 import asyncio
 import logging
+import numbers
 import os
 from typing import Any, Optional
 
@@ -83,6 +84,9 @@ class FullyAsyncLLMServerManager(AsyncLLMServerManager):
         min_global_steps, max_global_steps = None, None
         partial_rollout_resume_count = 0
         consecutive_empty_abort_count = 0
+        rollout_diagnostics: dict[str, Any] = {}
+        rollout_remote_generate_ms = 0.0
+        rollout_remote_generate_chunk_count = 0
         calculate_log_probs = bool(
             OmegaConf.select(self.config, "actor_rollout_ref.rollout.calculate_log_probs", default=False)
         )
@@ -132,6 +136,23 @@ class FullyAsyncLLMServerManager(AsyncLLMServerManager):
                 min_global_steps = global_steps
             max_global_steps = global_steps
 
+            for key in (
+                "rollout_server_id",
+                "rollout_request_id",
+                "rollout_request_instance_id",
+                "rollout_prompt_token_count",
+                "rollout_image_count",
+                "rollout_video_count",
+            ):
+                if key in output.extra_fields:
+                    rollout_diagnostics[key] = output.extra_fields[key]
+            remote_ms = output.extra_fields.get("rollout_remote_generate_ms")
+            if remote_ms is not None:
+                if not isinstance(remote_ms, numbers.Real) or isinstance(remote_ms, bool):
+                    raise ValueError(f"rollout_remote_generate_ms must be numeric, got {remote_ms!r}")
+                rollout_remote_generate_ms += float(remote_ms)
+                rollout_remote_generate_chunk_count += 1
+
             # 3. update max_new_tokens
             if original_max_tokens is not None:
                 sampling_params[limit_key] = original_max_tokens - len(final_output.token_ids)
@@ -152,6 +173,10 @@ class FullyAsyncLLMServerManager(AsyncLLMServerManager):
                     break
                 consecutive_empty_abort_count += 1
             partial_rollout_resume_count += 1
+        final_output.extra_fields.update(rollout_diagnostics)
+        if rollout_remote_generate_chunk_count:
+            final_output.extra_fields["rollout_remote_generate_ms"] = round(rollout_remote_generate_ms, 1)
+            final_output.extra_fields["rollout_remote_generate_chunk_count"] = rollout_remote_generate_chunk_count
         final_output.extra_fields["global_steps"] = global_steps
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps

@@ -111,6 +111,63 @@ async def test_partial_rollout_resume_concatenates_token_logprobs_and_step_span(
 
 
 @pytest.mark.asyncio
+async def test_partial_rollout_resume_preserves_rollout_diagnostics(monkeypatch):
+    outputs = [
+        TokenOutput(
+            token_ids=[10, 11],
+            log_probs=[-0.1, -0.2],
+            stop_reason="abort",
+            extra_fields={
+                "global_steps": 25,
+                "rollout_server_id": "server-0",
+                "rollout_request_id": "request-1",
+                "rollout_request_instance_id": "chunk-0",
+                "rollout_prompt_token_count": 3,
+                "rollout_image_count": 2,
+                "rollout_video_count": 0,
+                "rollout_remote_generate_ms": 1200.5,
+            },
+        ),
+        TokenOutput(
+            token_ids=[12],
+            log_probs=[-0.3],
+            stop_reason="stop",
+            extra_fields={
+                "global_steps": 26,
+                "rollout_server_id": "server-0",
+                "rollout_request_id": "request-1",
+                "rollout_request_instance_id": "chunk-1",
+                "rollout_prompt_token_count": 5,
+                "rollout_image_count": 2,
+                "rollout_video_count": 0,
+                "rollout_remote_generate_ms": 345.5,
+            },
+        ),
+    ]
+
+    async def fake_generate(self, request_id, *, prompt_ids, sampling_params, image_data=None, video_data=None):
+        del self, request_id, prompt_ids, sampling_params, image_data, video_data
+        return outputs.pop(0)
+
+    monkeypatch.setattr(AsyncLLMServerManager, "generate", fake_generate)
+
+    result = await _manager().generate(
+        "request-1",
+        prompt_ids=[1, 2, 3],
+        sampling_params={"max_new_tokens": 8},
+    )
+
+    assert result.extra_fields["rollout_server_id"] == "server-0"
+    assert result.extra_fields["rollout_request_id"] == "request-1"
+    assert result.extra_fields["rollout_request_instance_id"] == "chunk-1"
+    assert result.extra_fields["rollout_prompt_token_count"] == 5
+    assert result.extra_fields["rollout_image_count"] == 2
+    assert result.extra_fields["rollout_video_count"] == 0
+    assert result.extra_fields["rollout_remote_generate_ms"] == 1546.0
+    assert result.extra_fields["rollout_remote_generate_chunk_count"] == 2
+
+
+@pytest.mark.asyncio
 async def test_partial_rollout_resume_handles_multiple_abort_chunks(monkeypatch):
     outputs = [
         TokenOutput(

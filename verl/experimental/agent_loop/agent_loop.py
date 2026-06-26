@@ -60,6 +60,7 @@ from verl.utils.rollout_trace import (
     rollout_trace_attr,
     rollout_trace_op,
 )
+from verl.utils.rollout_phase_trace import trace_rollout_phase
 from verl.utils.tokenizer import normalize_token_ids
 from verl.workers.config import (
     DistillationConfig,
@@ -346,6 +347,15 @@ class AsyncLLMServerManager:
                 image_count=len(image_data) if image_data is not None else 0,
                 video_count=len(video_data) if video_data is not None else 0,
             )
+            trace_rollout_phase(
+                "llm_manager.remote_generate_begin",
+                request_id=request_id,
+                request_instance_id=request_instance_id,
+                server_id=server_id,
+                prompt_len=len(prompt_ids),
+                image_count=len(image_data) if image_data is not None else 0,
+                video_count=len(video_data) if video_data is not None else 0,
+            )
             remote_t0 = time.monotonic()
             output: TokenOutput | DiffusionOutput = await server.generate.remote(
                 request_id=request_instance_id,  # use new request_id for each turn
@@ -389,6 +399,17 @@ class AsyncLLMServerManager:
                 elapsed_ms=round(remote_ms, 1),
                 output_tokens=output_tokens,
             )
+            trace_rollout_phase(
+                "llm_manager.remote_generate_done",
+                request_id=request_id,
+                request_instance_id=request_instance_id,
+                server_id=server_id,
+                elapsed_ms=round(remote_ms, 1),
+                output_tokens=output_tokens,
+                prompt_len=len(prompt_ids),
+                image_count=len(image_data) if image_data is not None else 0,
+                video_count=len(video_data) if video_data is not None else 0,
+            )
             return output
         except Exception as exc:
             _trace_async_skd(
@@ -398,6 +419,13 @@ class AsyncLLMServerManager:
                 server_id=server_id,
                 error_type=type(exc).__name__,
                 error=repr(exc),
+            )
+            trace_rollout_phase(
+                "llm_manager.remote_generate_error",
+                request_id=request_id,
+                request_instance_id=request_instance_id,
+                server_id=server_id,
+                error_type=type(exc).__name__,
             )
             emit_async_skd_event(
                 "replica_request_finish",

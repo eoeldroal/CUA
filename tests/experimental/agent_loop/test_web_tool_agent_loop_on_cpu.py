@@ -847,6 +847,92 @@ def test_generation_uses_compact_server_prompt_ids_for_image_bearing_sglang_requ
     asyncio.run(_run())
 
 
+def test_generation_emits_rollout_phase_trace_for_prompt_build_and_generate(monkeypatch, capsys):
+    class _TraceServerManager:
+        def __init__(self):
+            self.calls = []
+
+        async def generate(self, **kwargs):
+            self.calls.append(kwargs)
+            return TokenOutput(
+                token_ids=[201],
+                log_probs=[-0.1],
+                num_preempted=0,
+                stop_reason=None,
+                extra_fields={"global_steps": 0},
+            )
+
+    class _FakeToolParser:
+        async def extract_tool_calls(self, response_ids, tools):
+            del response_ids, tools
+            return "", []
+
+    async def _run():
+        loop = _make_loop()
+        loop.tool_parser_name = "noop"
+        loop.rollout_config = SimpleNamespace(
+            name="sglang",
+            skip_tokenizer_init=False,
+            custom={},
+            multi_turn=SimpleNamespace(
+                web_osgym_window_enable=False,
+                web_osgym_window_history_n=1,
+                web_osgym_window_max_images_per_sample=6,
+            ),
+        )
+        loop.server_manager = _TraceServerManager()
+        loop.tool_parser = _FakeToolParser()
+
+        async def _fake_build_generation_inputs(agent_data):
+            del agent_data
+            return _WebOsGymGenerationInput(
+                prompt_ids=[301, 302, 303],
+                server_prompt_ids=[41, 42],
+                images=["image-1", "image-2"],
+                videos=None,
+                window_used=False,
+                image_indices=[0, 1],
+                selected_step_indices=[],
+                old_summary_turn_indices=[],
+                recent_observation_step_indices=[],
+                recent_assistant_turn_indices=[],
+                text_only_recent_step_count=0,
+            )
+
+        loop._build_web_osgym_generation_inputs = _fake_build_generation_inputs
+        agent_data = _agent_data(_FakeWebTool())
+        agent_data.prompt_ids = [100]
+        agent_data.extra_fields["web_osgym_env_reward_score"] = 0.0
+        agent_data.extra_fields["web_osgym_reward_fetched"] = True
+
+        state = await loop._handle_generating_state(agent_data, {})
+        assert state == AgentState.TERMINATED
+
+    monkeypatch.setenv("VERL_ROLLOUT_TRACE", "1")
+    asyncio.run(_run())
+
+    payloads = [
+        json.loads(line.removeprefix("[ROLLOUT_TRACE] "))
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("[ROLLOUT_TRACE] ")
+    ]
+    stages = {payload["stage"] for payload in payloads}
+    assert "web_agent.generation_input_build_done" in stages
+    assert "web_agent.generate_begin" in stages
+    assert "web_agent.generate_done" in stages
+
+    build_done = next(payload for payload in payloads if payload["stage"] == "web_agent.generation_input_build_done")
+    assert build_done["request_id"] == "agent-request"
+    assert build_done["prompt_len"] == 3
+    assert build_done["server_prompt_len"] == 2
+    assert build_done["image_count"] == 2
+    assert build_done["window_used"] is False
+
+    generate_begin = next(payload for payload in payloads if payload["stage"] == "web_agent.generate_begin")
+    assert generate_begin["request_prompt_len"] == 2
+    assert generate_begin["image_count"] == 2
+
+
 def test_generation_marks_sglang_abort_as_infra_abort_for_rollouter_drop():
     class _AbortServerManager:
         async def generate(self, **kwargs):
@@ -937,6 +1023,7 @@ def test_generation_preserves_recovered_partial_rollout_without_infra_abort():
                     "rollout_server_id": "student-replica-0",
                     "rollout_request_instance_id": "request-instance-0",
                     "rollout_remote_generate_ms": 456.7,
+                    "rollout_remote_generate_chunk_count": 2,
                 },
             )
 
@@ -980,6 +1067,7 @@ def test_generation_preserves_recovered_partial_rollout_without_infra_abort():
         generation = agent_data.extra_fields["web_osgym_assistant_turns"][-1]["generation"]
         assert generation["stop_reason"] == "stop"
         assert generation["partial_rollout_resume_count"] == 1
+        assert generation["remote_generate_chunk_count"] == 2
         assert generation["min_global_steps"] == 25
         assert generation["max_global_steps"] == 26
         assert output.response_ids == [301, 302]

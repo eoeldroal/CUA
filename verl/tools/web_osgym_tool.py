@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from verl.experimental.agent_loop.web_osgym_protocol import WebOsGymAction, WebOsGymClient
 from verl.tools.base_tool import BaseTool
 from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
+from verl.utils.rollout_phase_trace import trace_rollout_phase
 from verl.utils.rollout_trace import rollout_trace_op
 
 logger = logging.getLogger(__name__)
@@ -351,8 +352,37 @@ class WebOsGymTool(BaseTool):
         del kwargs
         instance_id = instance_id or str(uuid4())
         include_a11y = self.include_a11y if include_a11y is None else include_a11y
+        trace_rollout_phase(
+            "web_tool.start_http_begin",
+            tool_request_id=request_id,
+            task_id=task_id,
+            include_a11y=include_a11y,
+        )
+        start_t0 = time.monotonic()
         response = await self.client.start(request_id=request_id, task_id=task_id, include_a11y=include_a11y)
-        screen_width, screen_height = _image_size(response.image)
+        start_ms = (time.monotonic() - start_t0) * 1000
+        trace_rollout_phase(
+            "web_tool.start_http_done",
+            tool_request_id=request_id,
+            task_id=task_id,
+            elapsed_ms=round(start_ms, 1),
+            text_len=len(response.text or ""),
+            has_image=getattr(response, "image_b64", None) is not None,
+            image_b64_len=len(getattr(response, "image_b64", None) or ""),
+        )
+        image_t0 = time.monotonic()
+        decoded_image = response.image
+        image_ms = (time.monotonic() - image_t0) * 1000
+        screen_width, screen_height = _image_size(decoded_image)
+        trace_rollout_phase(
+            "web_tool.image_decode_done",
+            operation="start",
+            tool_request_id=request_id,
+            elapsed_ms=round(image_ms, 1),
+            has_image=decoded_image is not None,
+            image_width=screen_width,
+            image_height=screen_height,
+        )
         self.restore_instance(
             instance_id,
             task_id=task_id,
@@ -362,7 +392,7 @@ class WebOsGymTool(BaseTool):
             screen_width=screen_width,
             screen_height=screen_height,
         )
-        image = [response.image] if response.image is not None else None
+        image = [decoded_image] if decoded_image is not None else None
         response_kwargs = {"text": response.text}
         if image is not None:
             response_kwargs["image"] = image
@@ -855,6 +885,16 @@ class WebOsGymTool(BaseTool):
             cursor_x=cursor_x,
             cursor_y=cursor_y,
         )
+        trace_rollout_phase(
+            "web_tool.action_http_begin",
+            agent_request_id=agent_request_id,
+            tool_request_id=state["request_id"],
+            task_id=state["task_id"],
+            include_a11y=state["include_a11y"],
+            action_count=len(actions),
+            cursor_x=cursor_x,
+            cursor_y=cursor_y,
+        )
 
         try:
             http_t0 = time.monotonic()
@@ -867,6 +907,13 @@ class WebOsGymTool(BaseTool):
             http_ms = (time.monotonic() - http_t0) * 1000
         except httpx.HTTPStatusError as exc:
             _trace_async_skd(
+                "web_tool.action_http_error",
+                agent_request_id=agent_request_id,
+                tool_request_id=state["request_id"],
+                status_code=exc.response.status_code,
+                error_type=type(exc).__name__,
+            )
+            trace_rollout_phase(
                 "web_tool.action_http_error",
                 agent_request_id=agent_request_id,
                 tool_request_id=state["request_id"],
@@ -889,12 +936,30 @@ class WebOsGymTool(BaseTool):
                 status_code=None,
                 error_type=type(exc).__name__,
             )
+            trace_rollout_phase(
+                "web_tool.action_http_error",
+                agent_request_id=agent_request_id,
+                tool_request_id=state["request_id"],
+                status_code=None,
+                error_type=type(exc).__name__,
+            )
             raise
         response_status = getattr(response, "status", "ok")
         _trace_async_skd(
             "web_tool.action_http_done",
             agent_request_id=agent_request_id,
             tool_request_id=state["request_id"],
+            elapsed_ms=round(http_ms, 1),
+            status=response_status,
+            text_len=len(response.text or ""),
+            has_image=getattr(response, "image_b64", None) is not None,
+            image_b64_len=len(getattr(response, "image_b64", None) or ""),
+        )
+        trace_rollout_phase(
+            "web_tool.action_http_done",
+            agent_request_id=agent_request_id,
+            tool_request_id=state["request_id"],
+            task_id=state["task_id"],
             elapsed_ms=round(http_ms, 1),
             status=response_status,
             text_len=len(response.text or ""),
@@ -943,6 +1008,16 @@ class WebOsGymTool(BaseTool):
             image_width=width,
             image_height=height,
         )
+        trace_rollout_phase(
+            "web_tool.image_decode_done",
+            operation="action",
+            agent_request_id=agent_request_id,
+            tool_request_id=state["request_id"],
+            elapsed_ms=round(image_ms, 1),
+            has_image=decoded_image is not None,
+            image_width=width,
+            image_height=height,
+        )
         image = [decoded_image] if decoded_image is not None else None
         terminal_action = actions[0] if len(actions) == 1 and actions[0].action_type in {"DONE", "FAIL"} else None
         terminated = terminal_action is not None
@@ -955,6 +1030,16 @@ class WebOsGymTool(BaseTool):
         if image is not None:
             response_kwargs["image"] = image
         _trace_async_skd(
+            "web_tool.action_complete",
+            agent_request_id=agent_request_id,
+            tool_request_id=state["request_id"],
+            action_count=len(actions),
+            terminated=terminated,
+            termination_reason=termination_reason,
+            response_text_len=len(response.text or ""),
+            image_count=_safe_len(image),
+        )
+        trace_rollout_phase(
             "web_tool.action_complete",
             agent_request_id=agent_request_id,
             tool_request_id=state["request_id"],

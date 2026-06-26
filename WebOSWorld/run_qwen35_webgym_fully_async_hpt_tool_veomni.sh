@@ -7,6 +7,9 @@ cd "${VERL_ROOT}"
 
 RUN_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
 ROLLOUT_DATA_DIR="${ROLLOUT_DATA_DIR:-${VERL_ROOT}/logs/rollout_data/qwen35_webgym_fully_async_hpt_tool_veomni_${RUN_TIMESTAMP}}"
+VERL_ROLLOUT_TRACE="${VERL_ROLLOUT_TRACE:-1}"
+VERL_ROLLOUT_TRACE_QWENVL_DEBUG="${VERL_ROLLOUT_TRACE_QWENVL_DEBUG:-1}"
+ROLLOUT_GPU_UTIL_LOG="${ROLLOUT_GPU_UTIL_LOG:-${ROLLOUT_DATA_DIR}/gpu_util_1s.csv}"
 # HPT input is one prompt-level parquet dataset. Each row is still an RL prompt
 # row and carries tau_messages for SFT fallback routing.
 WEBGYM_HPT_DATASET_DIR="${WEBGYM_HPT_DATASET_DIR:-${VERL_ROOT}/data/webgym_hpt_tau_pr451_457_rows_444_tau}"
@@ -140,10 +143,10 @@ HPT_ASYNC_ARGS=(
     async_training.require_batches=1
 
     # Decouple rollout supply from trainer backlog. With rollout.n=6 this keeps
-    # up to 12 prompt groups in flight while allowing only 24 completed prompt
-    # groups to wait for learner consumption.
-    async_training.max_inflight_prompt_groups=12
-    async_training.max_completed_prompt_groups=24
+    # up to 16 prompt groups in flight while allowing 32 completed prompt groups
+    # to wait for learner consumption.
+    async_training.max_inflight_prompt_groups=16
+    async_training.max_completed_prompt_groups=32
 
     # Keep sync-induced generation aborts recoverable. Recovered chunks still
     # assemble into the same prompt-level HPT RolloutSample contract.
@@ -152,9 +155,42 @@ HPT_ASYNC_ARGS=(
     async_training.use_trainer_do_validate=False
 )
 
+rollout_trace_enabled_for_launcher() {
+    case "${VERL_ROLLOUT_TRACE}" in
+        "" | 0 | false | False | FALSE | no | No | NO | off | Off | OFF)
+            return 1
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+if rollout_trace_enabled_for_launcher; then
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        mkdir -p "$(dirname "${ROLLOUT_GPU_UTIL_LOG}")"
+        echo "[rollout_trace] writing GPU util samples to ${ROLLOUT_GPU_UTIL_LOG}" >&2
+        (
+            set +x
+            while true; do
+                nvidia-smi \
+                    --query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total,power.draw \
+                    --format=csv,noheader,nounits || true
+                sleep 1
+            done
+        ) >"${ROLLOUT_GPU_UTIL_LOG}" 2>&1 &
+        ROLLOUT_GPU_UTIL_PID=$!
+        trap 'kill "${ROLLOUT_GPU_UTIL_PID}" 2>/dev/null || true' EXIT
+    else
+        echo "[rollout_trace] nvidia-smi not found; GPU util sampling disabled" >&2
+    fi
+fi
+
 SGLANG_NUMA_BIND_V2=0 \
 SGLANG_ENABLE_TORCH_INFERENCE_MODE=1 \
 HYDRA_FULL_ERROR=1 \
+VERL_ROLLOUT_TRACE="${VERL_ROLLOUT_TRACE}" \
+VERL_ROLLOUT_TRACE_QWENVL_DEBUG="${VERL_ROLLOUT_TRACE_QWENVL_DEBUG}" \
 WEB_OSGYM_UNIT_TRACE=1 \
 WEB_OSGYM_TOOL_TRACE_DIR="${ROLLOUT_DATA_DIR}" \
 python -m verl.experimental.fully_async_policy.fully_async_main \
@@ -218,13 +254,13 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     actor_rollout_ref.rollout.multi_turn.enable=True \
     actor_rollout_ref.rollout.multi_turn.max_user_turns=36 \
     actor_rollout_ref.rollout.multi_turn.max_assistant_turns=36 \
-    actor_rollout_ref.rollout.multi_turn.max_assistant_response_tokens=8192 \
+    actor_rollout_ref.rollout.multi_turn.max_assistant_response_tokens=4096 \
     actor_rollout_ref.rollout.multi_turn.max_parallel_calls=5 \
     "actor_rollout_ref.rollout.multi_turn.tool_config_path=${WEBGYM_TOOL_CONFIG_PATH}" \
     "actor_rollout_ref.rollout.multi_turn.system_prompt_path=${WEBGYM_SYSTEM_PROMPT_PATH}" \
     actor_rollout_ref.rollout.multi_turn.format=qwen3_coder \
     actor_rollout_ref.rollout.agent.default_agent_loop=web_tool_agent \
-    actor_rollout_ref.rollout.agent.num_workers=4 \
+    actor_rollout_ref.rollout.agent.num_workers=8 \
     actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=4096 \
     "reward.custom_reward_function.path=${VERL_ROOT}/WebOSWorld/webgym_rl/reward_fn_webgym_rl.py" \
     reward.custom_reward_function.name=compute_score_webgym_rl \
@@ -244,7 +280,7 @@ python -m verl.experimental.fully_async_policy.fully_async_main \
     trainer.save_freq=5 \
     trainer.test_freq=-1 \
     trainer.resume_mode=resume_path \
-    "trainer.resume_from_path=${VERL_ROOT}/checkpoints/HPT_main/${WEBGYM_EXPERIMENT_NAME}/global_step_11" \
+    "trainer.resume_from_path=${VERL_ROOT}/checkpoints/HPT_main/${WEBGYM_EXPERIMENT_NAME}/global_step_25" \
     trainer.max_actor_ckpt_to_keep=3 \
     "trainer.rollout_data_dir=${ROLLOUT_DATA_DIR}" \
     +ray_kwargs.ray_init.object_store_memory=320000000000 \

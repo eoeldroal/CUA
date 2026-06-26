@@ -48,6 +48,7 @@ from verl.utils.config import omega_conf_to_dataclass
 from verl.utils.device import get_visible_devices_keyword
 from verl.utils.net_utils import is_valid_ipv6_address
 from verl.utils.profiler import DistProfiler, build_sglang_profiler_args
+from verl.utils.rollout_phase_trace import should_enable_qwenvl_processor_debug, trace_rollout_phase
 from verl.workers.config import HFModelConfig, RolloutConfig
 from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
 from verl.workers.rollout.sglang_rollout.sglang_rollout import _set_envs_and_config
@@ -72,6 +73,13 @@ def _trace_async_skd(stage: str, **fields: Any) -> None:
     parts = [f"{key}={value!r}" for key, value in fields.items()]
     suffix = f" {' '.join(parts)}" if parts else ""
     print(f"[ASYNC_SKD_TRACE] stage={stage}{suffix}", flush=True)
+
+
+def _apply_rollout_trace_sglang_debug(args: dict[str, Any]) -> bool:
+    if not should_enable_qwenvl_processor_debug():
+        return False
+    args["log_level"] = "debug"
+    return True
 
 
 def _safe_len(value: Any) -> int:
@@ -491,6 +499,7 @@ class SGLangHttpServer:
             else json.dumps({}),
             **engine_kwargs,
         }
+        qwenvl_debug_enabled = _apply_rollout_trace_sglang_debug(args)
 
         if args.get("nccl_port") is None:
             nccl_port_base = int(os.environ.get("VERL_SGLANG_NCCL_PORT_BASE", "41000"))
@@ -569,6 +578,18 @@ class SGLangHttpServer:
             node_rank=self.node_rank,
             requested_grammar_backend=args.get("grammar_backend"),
             server_args_grammar_backend=getattr(server_args, "grammar_backend", None),
+            attention_backend=args.get("attention_backend"),
+            mm_attention_backend=args.get("mm_attention_backend"),
+            base_gpu_id=self.base_gpu_id,
+            tp_size=args.get("tp_size"),
+            dp_size=args.get("dp_size"),
+        )
+        trace_rollout_phase(
+            "sglang.launch_server_args",
+            replica_rank=self.replica_rank,
+            node_rank=self.node_rank,
+            log_level=args.get("log_level"),
+            qwenvl_processor_debug=qwenvl_debug_enabled,
             attention_backend=args.get("attention_backend"),
             mm_attention_backend=args.get("mm_attention_backend"),
             base_gpu_id=self.base_gpu_id,
@@ -711,6 +732,16 @@ class SGLangHttpServer:
             video_count=_safe_len(video_data),
             multimodal_surplus=multimodal_surplus,
             sampling_keys=sorted(sampling_params.keys()),
+            max_model_len=self.config.max_model_len,
+        )
+        trace_rollout_phase(
+            "sglang.generate_entry",
+            request_id=request_id,
+            prompt_len=len(logical_prompt_ids),
+            request_prompt_len=len(request_prompt_ids),
+            image_count=_safe_len(image_data),
+            video_count=_safe_len(video_data),
+            multimodal_surplus=multimodal_surplus,
             max_model_len=self.config.max_model_len,
         )
         max_possible_tokens = self.config.max_model_len - len(logical_prompt_ids) - 1
@@ -866,6 +897,19 @@ class SGLangHttpServer:
                 video_count=_safe_len(video_data),
                 max_model_len=self.config.max_model_len,
             )
+        trace_rollout_phase(
+            "sglang.generate_request_begin",
+            request_id=request_id,
+            prompt_len=len(logical_prompt_ids),
+            request_prompt_len=len(request_prompt_ids),
+            max_new_tokens=max_new_tokens,
+            return_logprob=return_logprob,
+            prompt_logprobs=prompt_logprobs,
+            multimodal_surplus=multimodal_surplus,
+            image_count=_safe_len(image_data),
+            video_count=_safe_len(video_data),
+            max_model_len=self.config.max_model_len,
+        )
 
         iterator_t0 = time.monotonic()
         generate_iterator = self.tokenizer_manager.generate_request(generate_request, None)
@@ -925,6 +969,12 @@ class SGLangHttpServer:
                 request_input_kind=request_input_kind,
                 error_type=type(exc).__name__,
                 error=repr(exc),
+            )
+            trace_rollout_phase(
+                "sglang.generate_request_error",
+                request_id=request_id,
+                elapsed_ms=round(generate_ms, 1),
+                error_type=type(exc).__name__,
             )
             raise
         generate_ms = (time.monotonic() - generate_t0) * 1000
@@ -1003,6 +1053,21 @@ class SGLangHttpServer:
                 request_sent_to_scheduler_ts=meta_info.get("request_sent_to_scheduler_ts"),
                 response_sent_to_client_ts=meta_info.get("response_sent_to_client_ts"),
             )
+        trace_rollout_phase(
+            "sglang.generate_request_done",
+            request_id=request_id,
+            elapsed_ms=round(generate_ms, 1),
+            prompt_len=len(logical_prompt_ids),
+            request_prompt_len=len(request_prompt_ids),
+            output_ids_len=_safe_len(output.get("output_ids")),
+            finish_reason=finish_reason,
+            queue_time=meta_info.get("queue_time"),
+            prefill_launch_delay=meta_info.get("prefill_launch_delay"),
+            prefill_launch_latency=meta_info.get("prefill_launch_latency"),
+            inference_time=meta_info.get("inference_time"),
+            image_count=_safe_len(image_data),
+            video_count=_safe_len(video_data),
+        )
         if return_logprob:
             logprob_parse_t0 = time.monotonic()
             token_ids = list(output.get("output_ids", []))
