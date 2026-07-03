@@ -33,7 +33,7 @@ numpy
 omegaconf>=2.4.0.dev4
 openai
 openai-clip
-opencv-python>=4.7.0.72
+opencv-python>=5.0.0.93
 openpyxl
 pandas
 pdf2image>=1.17.0
